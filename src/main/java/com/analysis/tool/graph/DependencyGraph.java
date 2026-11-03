@@ -42,6 +42,65 @@ public class DependencyGraph {
     private final Map<MethodNode, Map<MethodNode, Set<List<String>>>> edgeArgTypes = new HashMap<>();
 
     /**
+     * How the callee class of an edge was determined (M2).
+     */
+    public enum Resolution {
+        /**
+         * The declaring class was determined from source and type information
+         * AND that class is declared in the analysed revision.
+         */
+        RESOLVED,
+        /**
+         * Several declared classes share the referenced simple name and the
+         * package/imports do not select one of them, so the declaring class
+         * cannot be confirmed. The call is kept conservatively.
+         */
+        AMBIGUOUS,
+        /**
+         * A type name was determined but it is not declared in the analysed
+         * revision (an external/third-party type), or no receiver type could
+         * be determined at all. The call keeps the name-based fallback.
+         */
+        UNKNOWN,
+        /**
+         * The receiver expression is a construct this analysis does not
+         * support (a chained call, an array access, a nested field, a lambda),
+         * so no declaring class could even be named. The call keeps the
+         * name-based fallback.
+         */
+        UNSUPPORTED
+    }
+
+    /**
+     * Revision-wide type and hierarchy information (M2), attached by
+     * {@link DependencyGraphBuilder}. It is read-only metadata and is never
+     * turned into edges, so it cannot enlarge the selected test set.
+     */
+    private TypeIndex typeIndex;
+
+    /** Attaches the revision-wide type index used to resolve the edges (M2). */
+    public void setTypeIndex(TypeIndex typeIndex) {
+        this.typeIndex = typeIndex;
+    }
+
+    /**
+     * The revision-wide type index attached when this graph was built (M2), or
+     * null for a graph assembled manually. Exposes the inheritance and
+     * interface relationships the edges were resolved against.
+     */
+    public TypeIndex getTypeIndex() {
+        return typeIndex;
+    }
+
+    /**
+     * Resolution state per edge: caller -> callee -> the set of states seen at
+     * every call site between the two nodes (M2). Aggregated to the least
+     * resolved state by {@link #getEdgeResolution}.
+     */
+    private final Map<MethodNode, Map<MethodNode, Set<Resolution>>> edgeResolutions =
+            new HashMap<>();
+
+    /**
      * Records that the caller method contains a call to the callee method.
      */
     public void addEdge(MethodNode caller, MethodNode callee) {
@@ -58,12 +117,21 @@ public class DependencyGraph {
 
     /**
      * Records a call edge together with the inferred type of every argument at
-     * the call site (M1). Both the arity and the argument types are accumulated
-     * per edge, so several call sites between the same two nodes cannot erase
-     * one another.
+     * the call site (M1) and an unknown resolution state (M2).
      */
     public void addEdge(MethodNode caller, MethodNode callee, int callSiteArity,
                         List<String> callSiteArgTypes) {
+        addEdge(caller, callee, callSiteArity, callSiteArgTypes, Resolution.UNKNOWN);
+    }
+
+    /**
+     * Records a call edge together with the inferred type of every argument at
+     * the call site (M1) and how the callee class was resolved (M2). Arity,
+     * argument types and resolution state are all accumulated per edge, so
+     * several call sites between the same two nodes cannot erase one another.
+     */
+    public void addEdge(MethodNode caller, MethodNode callee, int callSiteArity,
+                        List<String> callSiteArgTypes, Resolution resolution) {
         callees.computeIfAbsent(caller, k -> new HashSet<>()).add(callee);
         callers.computeIfAbsent(callee, k -> new HashSet<>()).add(caller);
         edgeArities.computeIfAbsent(caller, k -> new HashMap<>())
@@ -72,6 +140,51 @@ public class DependencyGraph {
         edgeArgTypes.computeIfAbsent(caller, k -> new HashMap<>())
                 .computeIfAbsent(callee, k -> new HashSet<>())
                 .add(new ArrayList<>(callSiteArgTypes));
+        edgeResolutions.computeIfAbsent(caller, k -> new HashMap<>())
+                .computeIfAbsent(callee, k -> new HashSet<>())
+                .add(resolution == null ? Resolution.UNKNOWN : resolution);
+    }
+
+    /**
+     * The aggregated resolution state of one edge: RESOLVED only when every call
+     * site that produced the edge was resolved, otherwise the least resolved
+     * state seen (a single unresolved call site is enough to keep the edge
+     * conservative).
+     */
+    public Resolution getEdgeResolution(MethodNode caller, MethodNode callee) {
+        Set<Resolution> recorded = edgeResolutions
+                .getOrDefault(caller, Collections.<MethodNode, Set<Resolution>>emptyMap())
+                .getOrDefault(callee, Collections.<Resolution>emptySet());
+        if (recorded.isEmpty()) {
+            return Resolution.UNKNOWN;
+        }
+        if (recorded.size() == 1 && recorded.contains(Resolution.RESOLVED)) {
+            return Resolution.RESOLVED;
+        }
+        if (recorded.contains(Resolution.UNKNOWN)) {
+            return Resolution.UNKNOWN;
+        }
+        if (recorded.contains(Resolution.UNSUPPORTED)) {
+            return Resolution.UNSUPPORTED;
+        }
+        return Resolution.AMBIGUOUS;
+    }
+
+    /**
+     * Every edge whose aggregated resolution state equals {@code state}, each
+     * keyed by its caller. Used to report the dependencies that could not be
+     * resolved exactly (M2-D.3).
+     */
+    public Map<MethodNode, Set<MethodNode>> edgesWithResolution(Resolution state) {
+        Map<MethodNode, Set<MethodNode>> result = new HashMap<>();
+        for (MethodNode caller : edgeResolutions.keySet()) {
+            for (MethodNode callee : edgeResolutions.get(caller).keySet()) {
+                if (getEdgeResolution(caller, callee) == state) {
+                    result.computeIfAbsent(caller, key -> new HashSet<>()).add(callee);
+                }
+            }
+        }
+        return result;
     }
 
     /** Recorded call-site arities for one edge (empty when none was recorded). */
@@ -188,6 +301,39 @@ public class DependencyGraph {
             }
             for (MethodNode caller : getCallers(node)) {
                 if (arityMatches(aritiesOf(caller, node), arity)) {
+                    result.add(caller);
+                }
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Returns the methods that directly call the CONSTRUCTOR of the given
+     * class, narrowed by call-site arity AND (M2) by the changed constructor's
+     * declared parameter types, so two constructors that share an arity but
+     * differ in parameter type - e.g. {@code A(int)} and {@code A(String)} -
+     * are not confused.
+     *
+     * The same conservative rule as {@link #getCallersByMethodNameAndTypes}
+     * applies: a caller is kept unless its argument types can be proven
+     * disjoint from the declared ones, and callers of the unresolved
+     * "UNKNOWN.&lt;init&gt;" node are always kept.
+     */
+    public Set<MethodNode> getConstructorCallersByTypes(
+            String className, int arity, List<String> declaredParameterTypes) {
+
+        Set<MethodNode> result = new HashSet<>();
+        for (MethodNode node : getAllNodes()) {
+            if (!MemberId.CONSTRUCTOR_NAME.equals(node.getMethodName())) {
+                continue;
+            }
+            if (!node.getClassName().equals(className)
+                    && !"UNKNOWN".equals(node.getClassName())) {
+                continue;
+            }
+            for (MethodNode caller : getCallers(node)) {
+                if (edgeMatches(caller, node, arity, declaredParameterTypes)) {
                     result.add(caller);
                 }
             }
