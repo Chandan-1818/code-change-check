@@ -13,6 +13,7 @@ import java.util.Set;
 import com.analysis.tool.graph.MethodNode;
 import com.analysis.tool.parser.JavaParserAnalyzer;
 import com.analysis.tool.parser.SourceParseException;
+import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
 import com.github.javaparser.ast.body.MethodDeclaration;
@@ -185,9 +186,12 @@ public class TestSourceProvider {
             return;
         }
 
+        CompilationUnit unit = JavaParserAnalyzer.parseWithoutComments(testSource);
+        String packageName = unit.getPackageDeclaration()
+                .map(declaration -> declaration.getNameAsString())
+                .orElse(null);
         List<ClassOrInterfaceDeclaration> classes =
-                JavaParserAnalyzer.parseWithoutComments(testSource)
-                        .findAll(ClassOrInterfaceDeclaration.class);
+                unit.findAll(ClassOrInterfaceDeclaration.class);
 
         Map<ClassOrInterfaceDeclaration, Set<MethodNode>> ownTests = new IdentityHashMap<>();
         Map<ClassOrInterfaceDeclaration, Set<MethodNode>> ownLifecycle = new IdentityHashMap<>();
@@ -197,8 +201,13 @@ public class TestSourceProvider {
             Set<MethodNode> lifecycle = new LinkedHashSet<>();
 
             for (MethodDeclaration method : classDecl.getMethods()) {
+                // TASK 2: the declaring package keeps two test classes that share
+                // a simple name in different packages distinct. The parameter
+                // types stay unknown (null) so the node still matches the graph's
+                // signature-aware caller node for this method.
                 MethodNode node = new MethodNode(
-                        classDecl.getNameAsString(), method.getNameAsString());
+                        classDecl.getNameAsString(), packageName,
+                        method.getNameAsString(), null);
                 if (hasAnyAnnotation(method, TEST_ANNOTATIONS)) {
                     tests.add(node);
                 } else if (hasAnyAnnotation(method, LIFECYCLE_ANNOTATIONS)) {

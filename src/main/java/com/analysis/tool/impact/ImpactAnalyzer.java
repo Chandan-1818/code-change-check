@@ -147,24 +147,74 @@ public class ImpactAnalyzer {
     }
 
     /**
-     * Finds the graph nodes a member refers to. Prefers an exact class match
-     * and falls back to name-only matching (conservative) when the class is
-     * not present in the graph.
+     * Finds the graph nodes a member refers to. Matching is staged, most specific
+     * first, and each stage falls back to the next (conservative) one when it is
+     * empty:
+     *
+     * <ol>
+     *   <li>signature match - same class, same package (when both are known) and
+     *       parameter types that are possibly compatible. This is what keeps a
+     *       change to {@code calculate(int)} from also marking
+     *       {@code calculate(String)} as changed;</li>
+     *   <li>class match - same declaring class, ignoring signature;</li>
+     *   <li>name-only match - the historical behaviour.</li>
+     * </ol>
+     *
+     * The package check is applied only when both sides carry one: an unknown
+     * package never excludes a node, so recall is not reduced.
      */
     private Set<MethodNode> matchNodes(DependencyGraph graph, MemberId member) {
-        Set<MethodNode> exact = new HashSet<>();
-        Set<MethodNode> byName = new HashSet<>();
+        Set<MethodNode> byName = new LinkedHashSet<>();
+        Set<MethodNode> byClass = new LinkedHashSet<>();
+        Set<MethodNode> bySignature = new LinkedHashSet<>();
 
         for (MethodNode node : graph.getAllNodes()) {
             if (!node.getMethodName().equals(member.getMemberName())) {
                 continue;
             }
             byName.add(node);
-            if (node.getClassName().equals(member.getClassName())) {
-                exact.add(node);
+            if (!node.getClassName().equals(member.getClassName())) {
+                continue;
+            }
+            byClass.add(node);
+            if (signatureMatches(node, member)) {
+                bySignature.add(node);
             }
         }
-        return exact.isEmpty() ? byName : exact;
+        if (!bySignature.isEmpty()) {
+            return bySignature;
+        }
+        if (!byClass.isEmpty()) {
+            return byClass;
+        }
+        return byName;
+    }
+
+    /**
+     * True when a graph node's known package and parameter types are compatible
+     * with the member's. Every unknown dimension is compatible with anything, so
+     * this can only exclude a node that provably has a different package or a
+     * disjoint parameter-type category.
+     */
+    private static boolean signatureMatches(MethodNode node, MemberId member) {
+        if (member.getPackageName() != null && node.getPackageName() != null
+                && !member.getPackageName().equals(node.getPackageName())) {
+            return false;
+        }
+        if (!node.hasParameterTypes() || !member.hasParameterTypes()) {
+            return true;
+        }
+        List<String> nodeTypes = node.getParameterTypes();
+        List<String> memberTypes = member.getParameterTypes();
+        if (nodeTypes.size() != memberTypes.size()) {
+            return false;
+        }
+        for (int i = 0; i < nodeTypes.size(); i++) {
+            if (!MemberId.possiblyCompatible(memberTypes.get(i), nodeTypes.get(i))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private ImpactSet analyze(
@@ -233,7 +283,8 @@ public class ImpactAnalyzer {
                 && !DependencyGraph.UNKNOWN_CLASS.equals(className)) {
             Integer arity = seedArities.get(current);
             return graph.getConstructorCallers(
-                    className, arity == null ? MemberId.UNKNOWN_ARITY : arity);
+                    className, current.getPackageName(),
+                    arity == null ? MemberId.UNKNOWN_ARITY : arity);
         }
 
         // A known declaring class enables class- and hierarchy-scoped matching
@@ -282,11 +333,23 @@ public class ImpactAnalyzer {
             return null;
         }
         Set<String> classes = new LinkedHashSet<>();
-        classes.add(className);
+        String packageName = current.getPackageName();
+        String qualifiedName = current.getQualifiedClassName();
+        // TASK 2: when the package is known, only the qualified name is added, so
+        // a same-named type in another package is genuinely NOT acceptable. When
+        // it is unknown the historical simple name is kept (conservative).
+        boolean packaged = packageName != null;
+        classes.add(packaged ? qualifiedName : className);
         classes.add(DependencyGraph.UNKNOWN_CLASS);
         TypeIndex typeIndex = graph.getTypeIndex();
         if (typeIndex != null) {
-            classes.addAll(typeIndex.supertypesDeclaring(className, current.getMethodName()));
+            if (packaged) {
+                classes.addAll(typeIndex.supertypesDeclaringQualified(
+                        qualifiedName, current.getMethodName()));
+            } else {
+                classes.addAll(typeIndex.supertypesDeclaring(
+                        className, current.getMethodName()));
+            }
         }
         return classes;
     }

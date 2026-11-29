@@ -29,6 +29,7 @@ import com.github.javaparser.ast.expr.SuperExpr;
 import com.github.javaparser.ast.expr.ThisExpr;
 import com.github.javaparser.ast.expr.UnaryExpr;
 import com.github.javaparser.ast.stmt.ExplicitConstructorInvocationStmt;
+import com.github.javaparser.ast.type.ClassOrInterfaceType;
 
 /**
  * Builds a DependencyGraph by parsing Java source code and recording, for each
@@ -114,8 +115,11 @@ public class DependencyGraphBuilder {
                         classDecl.findAll(MethodDeclaration.class);
 
                 for (MethodDeclaration method : methods) {
-                    MethodNode callerNode =
-                            new MethodNode(className, method.getNameAsString());
+                    // TASK 2: the caller node carries its package and its declared
+                    // parameter types, so an overloaded method is a distinct node.
+                    MethodNode callerNode = new MethodNode(className, imports.packageName,
+                            method.getNameAsString(),
+                            parameterTypeNames(method.getParameters()));
                     addCallEdges(graph, callerNode, className, method, typeIndex, imports);
                 }
 
@@ -123,8 +127,9 @@ public class DependencyGraphBuilder {
                         classDecl.findAll(ConstructorDeclaration.class);
 
                 for (ConstructorDeclaration constructor : constructors) {
-                    MethodNode callerNode =
-                            new MethodNode(className, MemberId.CONSTRUCTOR_NAME);
+                    MethodNode callerNode = new MethodNode(className, imports.packageName,
+                            MemberId.CONSTRUCTOR_NAME,
+                            parameterTypeNames(constructor.getParameters()));
                     addCallEdges(graph, callerNode, className, constructor, typeIndex, imports);
                 }
             }
@@ -150,34 +155,60 @@ public class DependencyGraphBuilder {
         for (MethodCallExpr call : declaration.findAll(MethodCallExpr.class)) {
             CalleeResolution callee = resolveMethodCallee(
                     call, enclosingClassName, declaration, typeIndex, imports);
-            graph.addEdge(callerNode, new MethodNode(callee.className, call.getNameAsString()),
-                    call.getArguments().size(),
-                    inferArgumentTypes(call.getArguments()),
-                    callee.state);
+            List<String> argumentTypes = inferArgumentTypes(call.getArguments());
+            // TASK 2: the callee node carries the resolved package and the inferred
+            // argument types, so an overload with a distinct signature is a
+            // distinct node and two call sites never overwrite one another.
+            graph.addEdge(callerNode,
+                    new MethodNode(callee.className, callee.packageName,
+                            call.getNameAsString(), argumentTypes),
+                    call.getArguments().size(), argumentTypes, callee.state);
         }
 
         for (ObjectCreationExpr creation : declaration.findAll(ObjectCreationExpr.class)) {
-            String typeName =
-                    MemberId.simpleTypeName(creation.getType().getNameAsString());
-            MethodNode calleeNode = new MethodNode(
-                    typeName.isEmpty() ? UNKNOWN_CLASS : typeName,
-                    MemberId.CONSTRUCTOR_NAME);
-            graph.addEdge(callerNode, calleeNode, creation.getArguments().size(),
-                    inferArgumentTypes(creation.getArguments()),
-                    resolutionOf(typeName, typeIndex, imports).state);
+            String typeName = qualifiedTypeName(creation.getType());
+            List<String> argumentTypes = inferArgumentTypes(creation.getArguments());
+            CalleeResolution callee = resolutionOf(typeName, typeIndex, imports);
+            graph.addEdge(callerNode,
+                    new MethodNode(callee.className, callee.packageName,
+                            MemberId.CONSTRUCTOR_NAME, argumentTypes),
+                    creation.getArguments().size(), argumentTypes, callee.state);
         }
 
         for (ExplicitConstructorInvocationStmt invocation
                 : declaration.findAll(ExplicitConstructorInvocationStmt.class)) {
             CalleeResolution callee = invocation.isThis()
-                    ? new CalleeResolution(enclosingClassName, Resolution.RESOLVED)
+                    ? new CalleeResolution(enclosingClassName, imports.packageName,
+                            Resolution.RESOLVED)
                     : resolveSuperConstructor(enclosingClassName, typeIndex, imports);
+            List<String> argumentTypes = inferArgumentTypes(invocation.getArguments());
             graph.addEdge(callerNode,
-                    new MethodNode(callee.className, MemberId.CONSTRUCTOR_NAME),
-                    invocation.getArguments().size(),
-                    inferArgumentTypes(invocation.getArguments()),
-                    callee.state);
+                    new MethodNode(callee.className, callee.packageName,
+                            MemberId.CONSTRUCTOR_NAME, argumentTypes),
+                    invocation.getArguments().size(), argumentTypes, callee.state);
         }
+    }
+
+    /** The declared parameter types of a member, normalised to their simple form. */
+    private static List<String> parameterTypeNames(NodeList<Parameter> parameters) {
+        List<String> types = new ArrayList<>();
+        for (Parameter parameter : parameters) {
+            types.add(MemberId.normalizeParameterType(parameter.getTypeAsString()));
+        }
+        return types;
+    }
+
+    /**
+     * The type reference exactly as written, including any qualifier
+     * ({@code com.example.alpha.Service} for a fully-qualified reference,
+     * {@code Service} for a bare one). Used so a fully-qualified receiver type
+     * can be resolved package-exactly (TASK 2).
+     */
+    private static String qualifiedTypeName(ClassOrInterfaceType type) {
+        if (type.getScope().isPresent()) {
+            return qualifiedTypeName(type.getScope().get()) + "." + type.getNameAsString();
+        }
+        return type.getNameAsString();
     }
 
     // ------------------------------------------------------------------
@@ -225,7 +256,7 @@ public class DependencyGraphBuilder {
             return resolveSuperMethod(enclosingClassName, methodName, typeIndex, imports);
         }
         if (expression instanceof ObjectCreationExpr) {
-            String typeName = ((ObjectCreationExpr) expression).getType().getNameAsString();
+            String typeName = qualifiedTypeName(((ObjectCreationExpr) expression).getType());
             return resolutionOf(typeName, typeIndex, imports);
         }
         if (expression instanceof CastExpr) {
@@ -309,21 +340,23 @@ public class DependencyGraphBuilder {
 
     /** A callee whose declaring class could not be named. */
     private static CalleeResolution unknown() {
-        return new CalleeResolution(UNKNOWN_CLASS, Resolution.UNKNOWN);
+        return new CalleeResolution(UNKNOWN_CLASS, null, Resolution.UNKNOWN);
     }
 
     /** A callee whose receiver form this analysis does not support. */
     private static CalleeResolution unsupported() {
-        return new CalleeResolution(UNKNOWN_CLASS, Resolution.UNSUPPORTED);
+        return new CalleeResolution(UNKNOWN_CLASS, null, Resolution.UNSUPPORTED);
     }
 
     /**
      * The resolution of a syntactically known type reference: RESOLVED when the
-     * type is declared in the revision, AMBIGUOUS when several declared types
-     * share the simple name and the imports/package do not select one, and
-     * UNKNOWN when the type is not declared in the revision. In every
-     * non-RESOLVED case the historical {@code UNKNOWN} callee node is kept, so
-     * the name-based fallback still finds the caller.
+     * reference resolves package-exactly to a type declared in the revision
+     * (a fully-qualified reference, a same-package type, a single import or a
+     * unique simple name), AMBIGUOUS when several declared types share the
+     * simple name and neither the qualifier, the package nor the imports select
+     * one, and UNKNOWN when no declared type of that name exists at all. In
+     * every non-RESOLVED case the historical {@code UNKNOWN} callee node is
+     * kept, so the name-based fallback still finds the caller.
      */
     private static CalleeResolution resolutionOf(
             String typeName, TypeIndex typeIndex, ImportContext imports) {
@@ -332,28 +365,38 @@ public class DependencyGraphBuilder {
         if (simple.isEmpty() || !typeIndex.containsType(simple)) {
             return unknown();
         }
-        if (typeIndex.isAmbiguousReference(
-                simple, imports.packageName, imports.singleImports, imports.wildcardImports)) {
-            return new CalleeResolution(simple, Resolution.AMBIGUOUS);
+        // TASK 2: resolve package-exactly first. A fully-qualified reference, a
+        // same-package type or a single import selects one declared type; only
+        // several same-simple-name types with nothing selecting one stay
+        // AMBIGUOUS. In that case the declaring class cannot be confirmed, so
+        // the UNKNOWN callee node is kept (the edge still reports AMBIGUOUS):
+        // a caller of an ambiguous reference is never dropped, which preserves
+        // the conservative fallback and recall.
+        String qualified = typeIndex.resolveQualifiedTypeName(
+                typeName, imports.packageName, imports.singleImports, imports.wildcardImports);
+        if (qualified == null) {
+            return new CalleeResolution(UNKNOWN_CLASS, null, Resolution.AMBIGUOUS);
         }
-        return new CalleeResolution(simple, Resolution.RESOLVED);
+        String packageName = TypeIndex.packageOfQualifiedName(qualified);
+        return new CalleeResolution(simple, packageName, Resolution.RESOLVED);
     }
 
     /**
      * The declared type of a local variable or a parameter of a declaration,
-     * or null when no such name is declared. An empty string means the type
-     * could not be determined (e.g. {@code var}).
+     * AS WRITTEN (a fully-qualified reference is kept qualified so it can be
+     * resolved package-exactly), or null when no such name is declared. An
+     * empty string means the type could not be determined (e.g. {@code var}).
      */
     private static String localOrParameterType(Node declaration, String name) {
         for (VariableDeclarator variable : declaration.findAll(VariableDeclarator.class)) {
             if (variable.getNameAsString().equals(name)) {
                 String type = variable.getTypeAsString();
-                return "var".equals(type) ? "" : MemberId.simpleTypeName(type);
+                return "var".equals(type) ? "" : type;
             }
         }
         for (Parameter parameter : declaration.findAll(Parameter.class)) {
             if (parameter.getNameAsString().equals(name)) {
-                return MemberId.simpleTypeName(parameter.getTypeAsString());
+                return parameter.getTypeAsString();
             }
         }
         return null;
@@ -403,11 +446,11 @@ public class DependencyGraphBuilder {
             return "boolean";
         }
         if (expr.isObjectCreationExpr()) {
-            return MemberId.simpleTypeName(
-                    ((ObjectCreationExpr) expr).getType().getNameAsString());
+            return MemberId.normalizeParameterType(
+                    qualifiedTypeName(((ObjectCreationExpr) expr).getType()));
         }
         if (expr.isCastExpr()) {
-            return MemberId.simpleTypeName(((CastExpr) expr).getType().asString());
+            return MemberId.normalizeParameterType(((CastExpr) expr).getType().asString());
         }
         if (expr.isUnaryExpr()) {
             return inferArgumentType(((UnaryExpr) expr).getExpression());
@@ -417,13 +460,16 @@ public class DependencyGraphBuilder {
         return MemberId.UNKNOWN_TYPE;
     }
 
-    /** The declaring class and resolution state of one call edge (M2). */
+    /** The declaring class, its package and the resolution state of one edge (M2, TASK 2). */
     private static final class CalleeResolution {
         private final String className;
+        /** The declaring package, or null when it could not be resolved. */
+        private final String packageName;
         private final Resolution state;
 
-        private CalleeResolution(String className, Resolution state) {
+        private CalleeResolution(String className, String packageName, Resolution state) {
             this.className = className;
+            this.packageName = packageName;
             this.state = state;
         }
     }

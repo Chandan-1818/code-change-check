@@ -283,8 +283,18 @@ public class DependencyGraph {
      *              {@link MemberId#UNKNOWN_ARITY} (-1) to include every arity.
      */
     public Set<MethodNode> getConstructorCallers(String className, int arity) {
+        return getConstructorCallers(className, null, arity);
+    }
+
+    /**
+     * Package-aware form of {@link #getConstructorCallers(String, int)}: when the
+     * declaring package is known, callers of a same-named constructor in another
+     * package are excluded, so a change to {@code alpha.Service}'s constructor
+     * does not select a caller of {@code beta.Service}'s constructor.
+     */
+    public Set<MethodNode> getConstructorCallers(String className, String packageName, int arity) {
         return getCallersScoped(MemberId.CONSTRUCTOR_NAME, arity,
-                Collections.<String>emptyList(), constructorClasses(className));
+                Collections.<String>emptyList(), constructorClasses(className, packageName));
     }
 
     /**
@@ -303,13 +313,23 @@ public class DependencyGraph {
             String className, int arity, List<String> declaredParameterTypes) {
 
         return getCallersScoped(MemberId.CONSTRUCTOR_NAME, arity,
-                declaredParameterTypes, constructorClasses(className));
+                declaredParameterTypes, constructorClasses(className, null));
     }
 
-    /** The declaring classes a constructor caller of {@code className} may belong to. */
-    private static Set<String> constructorClasses(String className) {
+    /**
+     * The declaring classes a constructor caller of {@code className} may belong
+     * to. When the package is known the qualified name is used, so a same-named
+     * type in another package is not matched; otherwise the simple name keeps the
+     * historical (conservative) behaviour. The unresolved {@link #UNKNOWN_CLASS}
+     * is always included.
+     */
+    private static Set<String> constructorClasses(String className, String packageName) {
         Set<String> classes = new HashSet<>();
-        classes.add(className);
+        if (packageName != null && !packageName.isEmpty()) {
+            classes.add(packageName + "." + className);
+        } else {
+            classes.add(className);
+        }
         classes.add(UNKNOWN_CLASS);
         return classes;
     }
@@ -375,8 +395,14 @@ public class DependencyGraph {
             if (!node.getMethodName().equals(methodName)) {
                 continue;
             }
+            // TASK 2: a class filter entry is a qualified name when the changed
+            // type's package is known, so a same-named type in another package is
+            // matched only through its own (simple) name, which the caller adds
+            // only when the package is unknown. This keeps the narrowing
+            // conservative while genuinely separating packages.
             if (acceptableClasses != null
-                    && !acceptableClasses.contains(node.getClassName())) {
+                    && !acceptableClasses.contains(node.getClassName())
+                    && !acceptableClasses.contains(node.getQualifiedClassName())) {
                 continue;
             }
             for (MethodNode caller : getCallers(node)) {

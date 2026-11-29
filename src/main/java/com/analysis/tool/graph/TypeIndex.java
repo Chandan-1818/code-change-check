@@ -36,10 +36,14 @@ import com.github.javaparser.ast.type.ClassOrInterfaceType;
  * index is read-only metadata - it is never turned into graph edges itself, so
  * including unchanged files cannot enlarge the selected test set.
  *
- * Types are keyed by their simple name, matching {@link MethodNode}'s
- * simple-name identity. Two types with the same simple name in different
- * packages therefore collapse to one index entry; that can only over-resolve to
- * a superset of the real declaring classes, never hide one.
+ * The legacy lookups are keyed by simple name and therefore collapse two types
+ * that share a simple name in different packages into one entry; that can only
+ * over-resolve to a superset of the real declaring classes, never hide one. On
+ * top of that the index also keeps the fully-qualified identity of every type
+ * ({@link #resolveQualifiedTypeName}, {@link #selfAndSupertypesQualified},
+ * {@link #subtypesOfQualified}, {@link #supertypesDeclaringQualified}), so the
+ * package-aware traversal can tell {@code com.example.alpha.Service} apart from
+ * {@code com.example.beta.Service}.
  */
 public final class TypeIndex {
 
@@ -52,6 +56,14 @@ public final class TypeIndex {
         private final boolean interfaceType;
         private String superClassName;
         private final List<String> interfaceNames = new ArrayList<>();
+        /**
+         * The direct supertypes as written in source (TASK 2), kept verbatim so
+         * they can be resolved to a fully qualified declared type using this
+         * type's own package and imports. {@code superClassName}/{@code interfaceNames}
+         * keep the simple form for the legacy simple-name APIs.
+         */
+        private String superClassReference;
+        private final List<String> interfaceReferences = new ArrayList<>();
         private final Set<String> singleImports = new LinkedHashSet<>();
         private final Set<String> wildcardImports = new LinkedHashSet<>();
         private final Set<String> declaredMethodNames = new LinkedHashSet<>();
@@ -100,6 +112,16 @@ public final class TypeIndex {
             return all;
         }
 
+        /** Every direct supertype reference as written: superclass first, then interfaces. */
+        private List<String> directSuperTypeReferences() {
+            List<String> all = new ArrayList<>();
+            if (superClassReference != null && !superClassReference.isEmpty()) {
+                all.add(superClassReference);
+            }
+            all.addAll(interfaceReferences);
+            return all;
+        }
+
         /** Simple name of a declared method, empty when the type declares none. */
         public Set<String> getDeclaredMethodNames() {
             return Collections.unmodifiableSet(declaredMethodNames);
@@ -115,6 +137,13 @@ public final class TypeIndex {
     private final Map<String, Set<String>> bySimpleName = new HashMap<>();
     /** Simple supertype name -> simple names of its direct subtypes. */
     private final Map<String, Set<String>> directSubtypes = new HashMap<>();
+    /**
+     * Resolved fully-qualified supertype name -> fully-qualified names of its
+     * direct subtypes (TASK 2). Kept separate from {@link #directSubtypes} so
+     * the legacy simple-name hierarchy API keeps its behaviour while the
+     * package-aware traversal uses exact qualified identities.
+     */
+    private final Map<String, Set<String>> directSubtypesQualified = new HashMap<>();
 
     private TypeIndex() {
     }
@@ -184,32 +213,51 @@ public final class TypeIndex {
         if (type instanceof ClassOrInterfaceDeclaration) {
             ClassOrInterfaceDeclaration declaration = (ClassOrInterfaceDeclaration) type;
             if (!declaration.getExtendedTypes().isEmpty()) {
-                String extended = MemberId.simpleTypeName(
-                        declaration.getExtendedTypes().get(0).getNameAsString());
+                ClassOrInterfaceType extended = declaration.getExtendedTypes().get(0);
                 if (info.superClassName == null) {
-                    info.superClassName = extended;
+                    info.superClassName = MemberId.simpleTypeName(extended.getNameAsString());
+                }
+                if (info.superClassReference == null) {
+                    info.superClassReference = rawTypeReference(extended);
                 }
             }
             for (ClassOrInterfaceType implemented : declaration.getImplementedTypes()) {
-                addInterface(info, implemented.getNameAsString());
+                addInterface(info, implemented);
             }
         } else if (type instanceof EnumDeclaration) {
             for (ClassOrInterfaceType implemented
                     : ((EnumDeclaration) type).getImplementedTypes()) {
-                addInterface(info, implemented.getNameAsString());
+                addInterface(info, implemented);
             }
         } else if (type instanceof RecordDeclaration) {
             for (ClassOrInterfaceType implemented
                     : ((RecordDeclaration) type).getImplementedTypes()) {
-                addInterface(info, implemented.getNameAsString());
+                addInterface(info, implemented);
             }
         }
     }
 
-    private static void addInterface(TypeInfo info, String interfaceName) {
-        String simpleName = MemberId.simpleTypeName(interfaceName);
+    /**
+     * The type reference exactly as written, including any qualifier
+     * ({@code com.foo.Bar} for {@code com.foo.Bar}, {@code Bar} for a bare
+     * {@code Bar}). Generics are not followed, they do not affect the
+     * declaring type of the reference.
+     */
+    private static String rawTypeReference(ClassOrInterfaceType type) {
+        if (type.getScope().isPresent()) {
+            return rawTypeReference(type.getScope().get()) + "." + type.getNameAsString();
+        }
+        return type.getNameAsString();
+    }
+
+    private static void addInterface(TypeInfo info, ClassOrInterfaceType implemented) {
+        String simpleName = MemberId.simpleTypeName(implemented.getNameAsString());
         if (!simpleName.isEmpty() && !info.interfaceNames.contains(simpleName)) {
             info.interfaceNames.add(simpleName);
+        }
+        String reference = rawTypeReference(implemented);
+        if (!reference.isEmpty() && !info.interfaceReferences.contains(reference)) {
+            info.interfaceReferences.add(reference);
         }
     }
 
@@ -234,7 +282,31 @@ public final class TypeIndex {
                 directSubtypes.computeIfAbsent(superType, key -> new LinkedHashSet<>())
                         .add(info.simpleName);
             }
+            for (String reference : info.directSuperTypeReferences()) {
+                String key = resolveSuperTypeKey(info, reference);
+                if (key == null || key.isEmpty()) {
+                    continue;
+                }
+                directSubtypesQualified.computeIfAbsent(key, k -> new LinkedHashSet<>())
+                        .add(info.qualifiedName);
+            }
         }
+    }
+
+    /**
+     * Resolves a supertype reference written inside {@code info} to the key it
+     * should be indexed under: the fully-qualified declared name when it can be
+     * resolved unambiguously with {@code info}'s own package and imports, or
+     * the simple name as a conservative fallback (an external/ambiguous
+     * supertype keeps the legacy simple-name mapping).
+     */
+    private String resolveSuperTypeKey(TypeInfo info, String reference) {
+        String resolved = resolveQualifiedTypeName(
+                reference, info.packageName, info.singleImports, info.wildcardImports);
+        if (resolved != null) {
+            return resolved;
+        }
+        return MemberId.simpleTypeName(reference);
     }
 
     public boolean isEmpty() {
@@ -245,8 +317,20 @@ public final class TypeIndex {
         return Collections.unmodifiableSet(bySimpleName.keySet());
     }
 
-    /** The single declared type with this simple name, or null when absent/ambiguous. */
+    /**
+     * Looks up a declared type. A fully-qualified reference resolves to that
+     * exact declared type (TASK 2), so two types that share a simple name in
+     * different packages can each be obtained precisely. Otherwise the single
+     * declared type with this simple name is returned, or null when it is
+     * absent or ambiguous.
+     */
     public TypeInfo findType(String simpleOrQualified) {
+        if (simpleOrQualified != null) {
+            TypeInfo exact = byQualifiedName.get(stripTypeDecoration(simpleOrQualified));
+            if (exact != null) {
+                return exact;
+            }
+        }
         String simpleName = MemberId.simpleTypeName(simpleOrQualified);
         Set<String> qualifiedNames = bySimpleName.get(simpleName);
         if (qualifiedNames == null || qualifiedNames.size() != 1) {
@@ -333,6 +417,180 @@ public final class TypeIndex {
     private static String packageOf(String qualifiedName) {
         int dot = qualifiedName.lastIndexOf('.');
         return dot < 0 ? "" : qualifiedName.substring(0, dot);
+    }
+
+    /** The package of a fully-qualified name, or "" when it has no package. */
+    public static String packageOfQualifiedName(String qualifiedName) {
+        return qualifiedName == null ? "" : packageOf(qualifiedName);
+    }
+
+    /**
+     * Resolves a type reference as written in source to the fully-qualified name
+     * of a declared type, using the referencing file's package and imports. This
+     * is the package-exact counterpart of {@link #resolveTypeReference}: it can
+     * tell {@code com.example.alpha.Service} apart from
+     * {@code com.example.beta.Service}.
+     *
+     * <p>Resolution order (every step only accepts a type actually declared in
+     * the analysed revision):
+     * <ol>
+     *   <li>a reference written fully qualified resolves to itself;</li>
+     *   <li>a type declared in the referencing file's own package;</li>
+     *   <li>a type named by a single-type import;</li>
+     *   <li>the only declared type of that simple name, when unambiguous;</li>
+     *   <li>a type named by a wildcard import.</li>
+     * </ol>
+     *
+     * <p>Returns null when the reference cannot be resolved unambiguously (an
+     * external type, or several declared types sharing a simple name with
+     * nothing selecting one), so the caller keeps its conservative fallback.
+     */
+    public String resolveQualifiedTypeName(String reference, String packageName,
+                                           Set<String> singleImports,
+                                           Set<String> wildcardImports) {
+        if (reference == null) {
+            return null;
+        }
+        String simpleName = MemberId.simpleTypeName(reference);
+        if (simpleName.isEmpty()) {
+            return null;
+        }
+        Set<String> candidates = bySimpleName.get(simpleName);
+        if (candidates == null || candidates.isEmpty()) {
+            return null;
+        }
+        String rawReference = stripTypeDecoration(reference);
+        if (rawReference.indexOf('.') >= 0 && byQualifiedName.containsKey(rawReference)) {
+            return rawReference;
+        }
+        // A single-type import SHADOWS a same-package type of the same simple
+        // name (JLS 6.4.1), so it is consulted before the same-package step.
+        if (singleImports != null) {
+            for (String imported : singleImports) {
+                if (byQualifiedName.containsKey(imported)
+                        && MemberId.simpleTypeName(imported).equals(simpleName)) {
+                    return imported;
+                }
+            }
+        }
+        if (packageName != null && !packageName.isEmpty()) {
+            String samePackage = packageName + "." + simpleName;
+            if (byQualifiedName.containsKey(samePackage)) {
+                return samePackage;
+            }
+        }
+        if (candidates.size() == 1) {
+            return candidates.iterator().next();
+        }
+        if (wildcardImports != null) {
+            for (String importedPackage : wildcardImports) {
+                String candidate = importedPackage + "." + simpleName;
+                if (candidates.contains(candidate)) {
+                    return candidate;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Removes generics, array and varargs decoration but keeps any package qualifier. */
+    private static String stripTypeDecoration(String typeName) {
+        String t = typeName.trim();
+        int angle = t.indexOf('<');
+        if (angle >= 0) {
+            t = t.substring(0, angle);
+        }
+        while (t.endsWith("[]")) {
+            t = t.substring(0, t.length() - 2).trim();
+        }
+        while (t.endsWith("...")) {
+            t = t.substring(0, t.length() - 3).trim();
+        }
+        return t.trim();
+    }
+
+    // ------------------------------------------------------------------
+    // TASK 2: package-exact hierarchy traversal.
+    //
+    // The legacy APIs above key the hierarchy by simple name (they may
+    // conflate two same-named types in different packages, which can only
+    // over-select). The methods below key it by fully-qualified name, so a
+    // supertype in one package is never confused with a same-named type in
+    // another.
+    // ------------------------------------------------------------------
+
+    /** This type and every transitive supertype, as fully-qualified names. */
+    public Set<String> selfAndSupertypesQualified(String qualifiedName) {
+        Set<String> result = new LinkedHashSet<>(reachableQualified(qualifiedName, false));
+        result.add(qualifiedName);
+        return result;
+    }
+
+    /** Every transitive subtype (subclasses and implementors), as qualified names. */
+    public Set<String> subtypesOfQualified(String qualifiedName) {
+        return reachableQualified(qualifiedName, true);
+    }
+
+    /**
+     * Transitive supertypes of a type (excluding the type itself) that declare a
+     * method of the given name, as fully-qualified names. A call written against
+     * one of these supertypes may dispatch to the type's override.
+     */
+    public Set<String> supertypesDeclaringQualified(String qualifiedName, String methodName) {
+        Set<String> result = new LinkedHashSet<>();
+        if (methodName == null || methodName.isEmpty()) {
+            return result;
+        }
+        for (String type : selfAndSupertypesQualified(qualifiedName)) {
+            if (type.equals(qualifiedName)) {
+                continue;
+            }
+            TypeInfo info = byQualifiedName.get(type);
+            if (info != null && info.getDeclaredMethodNames().contains(methodName)) {
+                result.add(type);
+            }
+        }
+        return result;
+    }
+
+    private Set<String> reachableQualified(String start, boolean subtypes) {
+        Set<String> result = new LinkedHashSet<>();
+        if (start == null || start.isEmpty()) {
+            return result;
+        }
+        Set<String> visited = new HashSet<>();
+        Deque<String> queue = new ArrayDeque<>();
+        queue.add(start);
+        visited.add(start);
+        while (!queue.isEmpty()) {
+            String current = queue.poll();
+            Set<String> next = subtypes
+                    ? directSubtypesQualified.getOrDefault(current, Collections.<String>emptySet())
+                    : directSuperTypeQualifiedNames(current);
+            for (String candidate : next) {
+                if (candidate == null || candidate.isEmpty()) {
+                    continue;
+                }
+                if (result.add(candidate) && visited.add(candidate)) {
+                    queue.add(candidate);
+                }
+            }
+        }
+        return result;
+    }
+
+    private Set<String> directSuperTypeQualifiedNames(String qualifiedName) {
+        Set<String> result = new LinkedHashSet<>();
+        TypeInfo info = byQualifiedName.get(qualifiedName);
+        if (info == null) {
+            return result;
+        }
+        for (String reference : info.directSuperTypeReferences()) {
+            String resolved = resolveQualifiedTypeName(
+                    reference, info.packageName, info.singleImports, info.wildcardImports);
+            result.add(resolved != null ? resolved : MemberId.simpleTypeName(reference));
+        }
+        return result;
     }
 
     /** The simple name of the direct superclass of a declared type, or null. */

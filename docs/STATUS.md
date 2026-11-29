@@ -1,6 +1,103 @@
 # Implementation status (evidence-based)
 
-Latest (2026-11-29, branch feature/complete-live-demo): **TASK 1 — dependency analysis and change
+Latest (2026-11-29, branch feature/complete-live-demo): **TASK 2 — signature-aware method identity,
+overload collisions and package-level type resolution** — VERIFIED. TASK 1 fixed *edge* targeting by
+declaring class and hierarchy; two collision-prone name-only identities remained, and TASK 2 replaces
+both with package/signature-aware ones used as the graph's real primary key (not a display-only change).
+
+1. **Overloaded methods collapsed to one graph node (root cause).** `MethodNode` identity was
+   `className + methodName`, so `f(int)` and `f(String)` produced the *same* node; a change to one
+   overload therefore marked every caller of the name. Fix: `MethodNode` now carries the declaring
+   **package** and the **declared parameter types**, and `equals` compares class *and* package *and*
+   member name *and* parameter types. `f(int)`, `f(String)` and `f(int,int)` are three distinct nodes.
+   `hashCode` is deliberately `className + methodName` only, so a legacy wildcard node (unknown
+   package/parameter types) still lands in the same bucket as the concrete node it must match; distinct
+   overloads then separate via `equals`. Return type is intentionally NOT part of identity (it cannot
+   distinguish Java overloads).
+
+2. **Parameter types were not part of the identity (root cause).** `MemberId` carried types, but the
+   graph node - the actual primary key in `DependencyGraph`'s maps - did not, so overloads merged. Fix:
+   the same signature identity is now used end-to-end: `MethodNode` (graph), `MemberId` (change
+   detection) and `JavaParserAnalyzer`/`MethodInfo` (declaration) all derive parameter types through one
+   normaliser.
+
+3. **Types were identified by simple name (root cause).** `TypeIndex` keyed declarations by simple name,
+   so `com.example.alpha.Service` and `com.example.beta.Service` could be conflated, and a single-type
+   import did not shadow a same-package type. Fix: `TypeIndex.TypeInfo` now records the qualified name
+   and package, each compilation unit's single/wildcard imports, and raw super-class/interface
+   references; resolution goes through `resolveQualifiedTypeName(reference, package, singleImports,
+   wildcardImports)` in JLS order - fully-qualified → single-type import (shadows same-package, JLS
+   6.4.1) → same package → unique declared simple name → wildcard import - returning `null` when
+   ambiguous/unresolved so the caller keeps its conservative fallback. `findType` now prefers an exact
+   qualified-name match before falling back to an unambiguous simple name.
+
+**New identity format.**
+
+- Graph node: `MethodNode(className, packageName, methodName, parameterTypes)`; display identifier
+  `Package.Class#method(param,param)` (`toIdentifier`). Constructors use the sentinel name `<init>`, so
+  a constructor never collides with a method.
+- Change identity: `MemberId(className, packageName, memberName, arity, kind, parameterTypes)` with
+  `getQualifiedClassName()`.
+- Parameter-type normalisation: `MemberId.normalizeParameterType` erases generics and the package
+  qualifier (`java.lang.String` ≡ `String`) but **preserves** array/varargs decoration, so `f(int)` and
+  `f(int[])` (two legal overloads) stay distinct; a varargs parameter `T...` normalises to `T[]`, its
+  binary form, so `f(String...)` and `f(String[])` agree.
+- Conservative wildcard: an unknown package or unknown parameter types on *either* side matches
+  anything, so a name-only query, an unresolved receiver, or an older caller never hides a change.
+
+**Files changed (production).** `graph/MethodNode.java` (package + parameter-type identity),
+`graph/MemberId.java` (`normalizeParameterType`, `getQualifiedClassName`, package-aware factories),
+`graph/TypeIndex.java` (per-CU imports, qualified-name + package `TypeInfo`, `resolveQualifiedTypeName`,
+qualified hierarchy: `selfAndSupertypesQualified`/`subtypesOfQualified`/`supertypesDeclaringQualified`/
+`directSubtypesQualified`, exact-match `findType`), `graph/DependencyGraphBuilder.java` (package-qualified
+callee resolution, signature-bearing caller/callee nodes), `graph/DependencyGraph.java`
+(`getConstructorCallers`/`constructorClasses` with package; `getCallersScoped` accepts a node by simple
+*or* qualified class name), `impact/ImpactAnalyzer.java` (staged signature→class→name node matching;
+package-aware `acceptableClasses` at every hop), `impact/ChangeImpactAnalyzer.java` and
+`impact/MemberChangeDetector.java` (package-carrying `MemberId`), `impact/TestSourceProvider.java`
+(test nodes carry the declaring package), `parser/JavaParserAnalyzer.java` and `parser/MethodInfo.java`
+(extract the declaring package; normalise parameter types).
+
+**Tests added (20).** `graph/MethodSignatureIdentityTest` (10): same name/different parameter types;
+same arity/different reference types; different parameter counts; primitive vs boxed reference; array vs
+element type; varargs normalised to the array form; constructor overloads distinct and never equal to a
+method; recursive overloads resolve to their own overload; identical signatures in different
+classes/packages; unknown parameter types degrade to a wildcard. `graph/PackageAwareTypeResolutionTest`
+(8): same class name in two packages stays separate; same name in different packages with inheritance;
+cross-package call resolves to the declaring package; imported identical simple names; fully-qualified
+reference; same-package resolution without an import; ambiguous simple name stays unresolved yet still
+finds the caller; unresolved external type is `UNKNOWN` and keeps the fallback.
+
+**Phase 7 real-project validation.** `impact/PackageOverloadImpactValidationTest` (2) builds a throwaway
+Git repo with `com.example.alpha.Service` (`calculate(int)`/`calculate(String)`/`helper(int)`),
+`alpha.Manager` (`runInt`→`calculate(1)`, `runString`→`calculate("x")`), `alpha.Facade`
+(`processInt`/`processString`), `com.example.beta.Service` (`calculate(int)`, same simple name) and
+`beta.Client` (`runBeta`→`beta.Service.calculate(7)`), plus `AlphaTest.testIntChain`/`testStringCall`
+and `BetaTest.testBeta`. Modifying **only** `alpha.Service.calculate(int)` the pipeline reports:
+changed = {`Service#calculate`}; direct = {`Manager#runInt`}; transitive = {`Facade#processInt`};
+`|impacted| == |direct| + |transitive|` (disjoint); the `calculate(String)` chain
+(`Manager#runString`, `Facade#processString`), the same-named `beta.Service` caller (`Client#runBeta`)
+and all unrelated classes/tests are excluded; the changed method is not counted as impacted; and only
+`AlphaTest#testIntChain` is selected. The mirror test modifies only `calculate(String)` and symmetrically
+selects only `AlphaTest#testStringCall`. The impact/type logic is exactly right here; the only
+conservative case is an *unknown* call-site type (e.g. a parameter of unknown static type), which is
+deliberately kept (never hides a change).
+
+**Verification evidence.** Focused suite (MethodSignatureIdentityTest, PackageAwareTypeResolutionTest,
+PackageOverloadImpactValidationTest, MemberIdTest, DependencyGraphArityTest, DependencyGraphOverloadTypeTest,
+DependencyGraphBuilderIntegrationTest, ImpactAnalyzerOverloadTypeTest, TestSourceProviderTest) = 51 tests,
+0 failures, BUILD SUCCESS. Full suite `mvn -o test` on JDK 23.0.2 (compiled to target 17): **468 run,
+0 failures, 0 errors, 0 skipped, BUILD SUCCESS** (448 before + 20 new);
+`docs/verification/2026-11-29-task2-full-test-final.log`. `mvn -o clean package`: **468 run, 0 failures,
+0 errors, 0 skipped, BUILD SUCCESS**, shaded JAR rebuilt;
+`docs/verification/2026-11-29-task2-package.log`. Remaining limitations: a genuinely ambiguous parameter
+type (two same-named declared types, no import selecting one) is left `UNKNOWN` and matched
+conservatively; transitive (depth ≥ 2) hops still narrow by class/hierarchy, not by argument type,
+because a transitive caller's overload is unknown; field/data-dependency edges remain out of scope (as
+in TASK 1); the `TestSourceProvider` Surefire identifier keeps the `Class#method` form (no package
+prefix), which is unchanged from H7 and does not affect node identity or selection.
+
+Previous (2026-11-29, branch feature/complete-live-demo): **TASK 1 — dependency analysis and change
 impact detection** — VERIFIED. The engine now resolves call edges by declaring class and hierarchy at
 EVERY hop, not only the first, so identically named methods in different classes no longer collide.
 Weaknesses found and their root causes:
@@ -482,7 +579,7 @@ nothing). GAP-17 CLOSED.
 | Method change detection | IN PROGRESS | MethodChangeDetectorSafetyTest, NonMethodChangeDetectorTest pass | name-only identity (GAP-01, 06) |
 | Member identity + arity-aware selection + constructors (H3) | VERIFIED | MemberIdTest, DependencyGraphArityTest, MemberChangeDetectorTest, MemberAwareSelectionIntegrationTest in docs/verification/2026-11-01-mvn-test-h3.txt | same-arity overloads collapse (GAP-01 partial); callee UNKNOWN (GAP-06); inheritance/override edges (GAP-05 partial) |
 | Class-level + build/resource triggers (H4) | VERIFIED | ChangedFileClassifierTest, NonMethodChangeDetectorTest, ChangeImpactAnalyzerBuildResourceFallbackTest in docs/verification/2026-11-01-mvn-test-h4.txt | build/resource changes only escalated, not analysed (GAP-04 partial); class-header triggers additive-only (GAP-03 partial) |
-| Dependency graph, impact, selection | VERIFIED (TASK 1) | DependencyImpactScenariosTest (21 tests) + ControlledProjectImpactValidationTest in docs/verification/2026-11-29-dependency-impact-full-test.log (448 tests green) | class/hierarchy-scoped edges at every hop, disjoint direct/transitive sets, graceful parse; still open: name-based node identity (GAP-01 partial), no field/data edges, TypeIndex simple-name identity |
+| Dependency graph, impact, selection | VERIFIED (TASK 2) | MethodSignatureIdentityTest (10) + PackageAwareTypeResolutionTest (8) + PackageOverloadImpactValidationTest (2) in docs/verification/2026-11-29-task2-full-test-final.log (468 tests green) | signature-aware node identity (overloads and same-named classes in different packages are distinct), package-qualified type resolution; still open: ambiguous/unresolved parameter types stay `UNKNOWN` (conservative), transitive hops narrow by class/hierarchy not argument type, no field/data edges |
 | Test discovery (H7) | VERIFIED | TestSourceProviderTest, H7TestDiscoveryIntegrationTest, ImpactSetExplanationChainTest in docs/verification/2026-11-01-mvn-test-h7.txt | enum/record test containers not inspected (GAP-13 partial); callee UNKNOWN in explanation chain (GAP-06) |
 | Impact depth configurable + truncation reporting (H6) | VERIFIED | ImpactAnalyzerDepthTest, SelectTestsCliTruncationTest in docs/verification/2026-11-01-mvn-test-h6.txt | GAP-07 closed by H6 |
 | CLI tools, test execution | IN PROGRESS | tests pass | enum/record discovery (GAP-13 partial) |

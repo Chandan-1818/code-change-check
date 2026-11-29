@@ -57,12 +57,15 @@ public class JavaParserAnalyzer {
 
     public List<MethodInfo> extractMethods(String javaSourceCode) {
         List<MethodInfo> methods = new ArrayList<>();
-        for (MethodDeclaration declaration : parseWithoutComments(javaSourceCode).findAll(MethodDeclaration.class)) {
+        CompilationUnit unit = parseWithoutComments(javaSourceCode);
+        String packageName = packageNameOf(unit);
+        for (MethodDeclaration declaration : unit.findAll(MethodDeclaration.class)) {
             String bodyText = declaration.getBody().map(Object::toString).orElse("");
             String header = declaration.getAnnotations().toString()
                     + " " + declaration.getDeclarationAsString(true, true, true);
             methods.add(new MethodInfo(
                     enclosingTypeName(declaration, "UNKNOWN"),
+                    packageName,
                     declaration.getNameAsString(),
                     bodyText,
                     header,
@@ -80,14 +83,16 @@ public class JavaParserAnalyzer {
      */
     public List<MethodInfo> extractConstructors(String javaSourceCode) {
         List<MethodInfo> constructors = new ArrayList<>();
-        for (ConstructorDeclaration declaration : parseWithoutComments(javaSourceCode)
-                .findAll(ConstructorDeclaration.class)) {
+        CompilationUnit unit = parseWithoutComments(javaSourceCode);
+        String packageName = packageNameOf(unit);
+        for (ConstructorDeclaration declaration : unit.findAll(ConstructorDeclaration.class)) {
             String bodyText = declaration.getBody().toString();
             String header = declaration.getAnnotations().toString()
                     + " " + declaration.getModifiers().toString()
                     + declaration.getNameAsString() + declaration.getParameters();
             constructors.add(new MethodInfo(
                     enclosingTypeName(declaration, declaration.getNameAsString()),
+                    packageName,
                     MemberId.CONSTRUCTOR_NAME,
                     bodyText,
                     header,
@@ -98,14 +103,24 @@ public class JavaParserAnalyzer {
         return constructors;
     }
 
+    /** The declared package of a compilation unit, or null when there is none. */
+    private static String packageNameOf(CompilationUnit unit) {
+        return unit.getPackageDeclaration()
+                .map(declaration -> declaration.getNameAsString())
+                .filter(name -> !name.trim().isEmpty())
+                .orElse(null);
+    }
+
     /**
      * The declared parameter type names in order, normalised to their simple
-     * form (M1). Used for overload identity and conservative type matching.
+     * form while KEEPING array/varargs decoration (TASK 2), so {@code f(int)}
+     * and {@code f(int[])} are distinct identities. Used for overload identity
+     * and conservative type matching.
      */
     private static List<String> parameterTypeNames(List<Parameter> parameters) {
         List<String> types = new ArrayList<>();
         for (Parameter parameter : parameters) {
-            types.add(MemberId.simpleTypeName(parameter.getTypeAsString()));
+            types.add(MemberId.normalizeParameterType(parameter.getTypeAsString()));
         }
         return types;
     }

@@ -526,14 +526,20 @@ public class ChangeImpactAnalyzer {
         return members;
     }
 
-    /** Maps an extracted member to its identity (method or constructor). */
+    /**
+     * Maps an extracted member to its identity (method or constructor),
+     * carrying the declaring package so that two classes that share a simple
+     * name in different packages stay distinct members (TASK 2).
+     */
     private MemberId toMemberId(MethodInfo member) {
         if (MemberId.CONSTRUCTOR_NAME.equals(member.getName())) {
             return MemberId.forConstructor(
-                    member.getClassName(), member.getArity(), member.getParameterTypes());
+                    member.getClassName(), member.getPackageName(),
+                    member.getArity(), member.getParameterTypes());
         }
         return MemberId.forMethod(
-                member.getClassName(), member.getName(), member.getArity(), member.getParameterTypes());
+                member.getClassName(), member.getPackageName(),
+                member.getName(), member.getArity(), member.getParameterTypes());
     }
 
     /**

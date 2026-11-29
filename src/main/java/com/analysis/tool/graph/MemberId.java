@@ -7,9 +7,14 @@ import java.util.Objects;
 
 /**
  * Identity of a declared member (method or constructor) precise enough to
- * separate overloads that have different arities OR different parameter types.
+ * separate overloads that have different arities OR different parameter types,
+ * and members of classes that share a simple name across packages.
  *
- * className      - the class that declares the member (may be "UNKNOWN").
+ * className      - the simple name of the class that declares the member
+ *                  (may be "UNKNOWN").
+ * packageName    - the declaring package, or null when it is unknown. When
+ *                  known, two classes that share a simple name in different
+ *                  packages are DISTINCT members.
  * memberName     - simple method name, or {@link #CONSTRUCTOR_NAME} for a
  *                  constructor.
  * arity          - number of declared parameters, or {@link #UNKNOWN_ARITY}
@@ -18,12 +23,16 @@ import java.util.Objects;
  * parameterTypes - declared parameter type names in order, normalised to their
  *                  simple form. Empty means "unknown - do not narrow by type".
  *
- * Type information (M1): when the declared parameter types are known, two
- * overloads that share a name AND an arity but differ in parameter type
- * (e.g. f(int) and f(String)) are now DISTINCT MemberIds. When the types are
+ * Parameter-type information (M1): when the declared parameter types are known,
+ * two overloads that share a name AND an arity but differ in parameter type
+ * (e.g. f(int) and f(String)) are DISTINCT MemberIds. When the types are
  * unknown (an older caller that used the 4-argument constructor), the identity
  * degrades exactly to the previous (class, name, arity, kind) behaviour, which
  * can only over-select, never hide a change.
+ *
+ * Package information (TASK 2): when the package is known, a null package is
+ * treated as unknown (matches anything), so an older caller that never supplied
+ * a package still matches - conservatively, never hiding a change.
  */
 public class MemberId {
 
@@ -34,18 +43,27 @@ public class MemberId {
     public static final String CONSTRUCTOR_NAME = "<init>";
 
     private final String className;
+    private final String packageName;
     private final String memberName;
     private final int arity;
     private final MemberKind kind;
     private final List<String> parameterTypes;
 
     public MemberId(String className, String memberName, int arity, MemberKind kind) {
-        this(className, memberName, arity, kind, Collections.emptyList());
+        this(className, null, memberName, arity, kind, Collections.emptyList());
     }
 
     public MemberId(String className, String memberName, int arity, MemberKind kind,
                     List<String> parameterTypes) {
+        this(className, null, memberName, arity, kind, parameterTypes);
+    }
+
+    public MemberId(String className, String packageName, String memberName, int arity,
+                    MemberKind kind, List<String> parameterTypes) {
         this.className = className;
+        this.packageName = (packageName == null || packageName.trim().isEmpty())
+                ? null
+                : packageName.trim();
         this.memberName = memberName;
         this.arity = arity;
         this.kind = kind;
@@ -63,6 +81,12 @@ public class MemberId {
         return new MemberId(className, methodName, arity, MemberKind.METHOD, parameterTypes);
     }
 
+    public static MemberId forMethod(String className, String packageName, String methodName,
+                                     int arity, List<String> parameterTypes) {
+        return new MemberId(className, packageName, methodName, arity, MemberKind.METHOD,
+                parameterTypes);
+    }
+
     public static MemberId forConstructor(String className, int arity) {
         return new MemberId(className, CONSTRUCTOR_NAME, arity, MemberKind.CONSTRUCTOR);
     }
@@ -71,8 +95,24 @@ public class MemberId {
         return new MemberId(className, CONSTRUCTOR_NAME, arity, MemberKind.CONSTRUCTOR, parameterTypes);
     }
 
+    public static MemberId forConstructor(String className, String packageName, int arity,
+                                          List<String> parameterTypes) {
+        return new MemberId(className, packageName, CONSTRUCTOR_NAME, arity,
+                MemberKind.CONSTRUCTOR, parameterTypes);
+    }
+
     public String getClassName() {
         return className;
+    }
+
+    /** The declaring package, or null when it is unknown. */
+    public String getPackageName() {
+        return packageName;
+    }
+
+    /** The package-qualified class name, or the simple name when no package is known. */
+    public String getQualifiedClassName() {
+        return packageName == null ? className : packageName + "." + className;
     }
 
     public String getMemberName() {
@@ -102,12 +142,13 @@ public class MemberId {
 
     /** Returns a copy of this id with a different arity (used to disable filtering). */
     public MemberId withArity(int newArity) {
-        return new MemberId(className, memberName, newArity, kind, parameterTypes);
+        return new MemberId(className, packageName, memberName, newArity, kind, parameterTypes);
     }
 
     /** Returns a copy of this id with no parameter-type information. */
     public MemberId withoutParameterTypes() {
-        return new MemberId(className, memberName, arity, kind);
+        return new MemberId(className, packageName, memberName, arity, kind,
+                Collections.emptyList());
     }
 
     @Override
@@ -117,6 +158,7 @@ public class MemberId {
         MemberId that = (MemberId) o;
         return arity == that.arity
                 && Objects.equals(className, that.className)
+                && Objects.equals(packageName, that.packageName)
                 && Objects.equals(memberName, that.memberName)
                 && kind == that.kind
                 && Objects.equals(parameterTypes, that.parameterTypes);
@@ -124,12 +166,12 @@ public class MemberId {
 
     @Override
     public int hashCode() {
-        return Objects.hash(className, memberName, arity, kind, parameterTypes);
+        return Objects.hash(className, packageName, memberName, arity, kind, parameterTypes);
     }
 
     @Override
     public String toString() {
-        return className + "." + memberName
+        return getQualifiedClassName() + "." + memberName
                 + (arity < 0 ? "" : "/" + arity)
                 + (parameterTypes.isEmpty() ? "" : parameterTypes);
     }
@@ -168,6 +210,53 @@ public class MemberId {
             t = t.substring(dot + 1);
         }
         return t.trim();
+    }
+
+    /**
+     * Normalises a declared parameter type for IDENTITY purposes (TASK 2).
+     *
+     * <p>Like {@link #simpleTypeName} it erases generics and strips the package
+     * qualifier, so a fully-qualified and a simple reference to the same type
+     * agree ({@code java.lang.String} and {@code String} both give
+     * {@code String}). Unlike it, array and varargs decoration is PRESERVED
+     * (a varargs parameter is normalised to an array, its binary form), so
+     * {@code f(int)} and {@code f(int[])} - two legal overloads - stay distinct
+     * identities instead of collapsing.
+     *
+     * <p>Used only where the parameter types form part of a member's identity
+     * (graph nodes and change detection). The coarser {@link #simpleTypeName}
+     * is kept for the conservative compatibility check
+     * ({@link #possiblyCompatible}), which deliberately ignores array-ness so it
+     * can only ever over-select.
+     */
+    public static String normalizeParameterType(String typeName) {
+        if (typeName == null) {
+            return "";
+        }
+        String t = typeName.trim();
+        StringBuilder arraySuffix = new StringBuilder();
+        boolean stripped = true;
+        while (stripped) {
+            stripped = false;
+            if (t.endsWith("[]")) {
+                t = t.substring(0, t.length() - 2).trim();
+                arraySuffix.append("[]");
+                stripped = true;
+            } else if (t.endsWith("...")) {
+                t = t.substring(0, t.length() - 3).trim();
+                arraySuffix.append("[]");
+                stripped = true;
+            }
+        }
+        int angle = t.indexOf('<');
+        if (angle >= 0) {
+            t = t.substring(0, angle).trim();
+        }
+        int dot = t.lastIndexOf('.');
+        if (dot >= 0) {
+            t = t.substring(dot + 1);
+        }
+        return t.trim() + arraySuffix;
     }
 
     /** Sentinel used for a call-site argument whose type could not be inferred. */

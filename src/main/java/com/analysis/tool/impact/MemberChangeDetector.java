@@ -77,9 +77,11 @@ public class MemberChangeDetector {
     private MemberId toMemberId(MethodInfo member) {
         if (MemberId.CONSTRUCTOR_NAME.equals(member.getName())) {
             return MemberId.forConstructor(
-                    member.getClassName(), member.getArity(), member.getParameterTypes());
+                    member.getClassName(), member.getPackageName(), member.getArity(),
+                    member.getParameterTypes());
         }
         return MemberId.forMethod(
-                member.getClassName(), member.getName(), member.getArity(), member.getParameterTypes());
+                member.getClassName(), member.getPackageName(), member.getName(),
+                member.getArity(), member.getParameterTypes());
     }
 }

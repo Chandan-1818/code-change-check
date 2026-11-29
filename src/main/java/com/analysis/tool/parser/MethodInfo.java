@@ -8,6 +8,9 @@ import java.util.Objects;
  * A single method or constructor declaration extracted from parsed Java source.
  *
  * className      - simple name of the declaring class ("UNKNOWN" if not found).
+ * packageName    - the declaring package, or null when the source has no
+ *                  package declaration. Lets two classes that share a simple
+ *                  name in different packages stay distinct.
  * name           - simple method name; constructors use "&lt;init&gt;".
  * bodyText       - pretty-printed body, comments stripped.
  * declaration    - modifiers, return type, parameters, throws clause and
@@ -27,6 +30,7 @@ import java.util.Objects;
 public class MethodInfo {
 
     private final String className;
+    private final String packageName;
     private final String name;
     private final String bodyText;
     private final String declaration;
@@ -35,22 +39,31 @@ public class MethodInfo {
     private final List<String> parameterTypes;
 
     public MethodInfo(String name, String bodyText) {
-        this("", name, bodyText, "", -1, false, Collections.emptyList());
+        this("", null, name, bodyText, "", -1, false, Collections.emptyList());
     }
 
     public MethodInfo(String name, String bodyText, String declaration) {
-        this("", name, bodyText, declaration, -1, false, Collections.emptyList());
+        this("", null, name, bodyText, declaration, -1, false, Collections.emptyList());
     }
 
     public MethodInfo(String className, String name, String bodyText,
                       String declaration, int arity, boolean varargs) {
-        this(className, name, bodyText, declaration, arity, varargs, Collections.emptyList());
+        this(className, null, name, bodyText, declaration, arity, varargs, Collections.emptyList());
     }
 
     public MethodInfo(String className, String name, String bodyText,
                       String declaration, int arity, boolean varargs,
                       List<String> parameterTypes) {
+        this(className, null, name, bodyText, declaration, arity, varargs, parameterTypes);
+    }
+
+    public MethodInfo(String className, String packageName, String name, String bodyText,
+                      String declaration, int arity, boolean varargs,
+                      List<String> parameterTypes) {
         this.className = className;
+        this.packageName = (packageName == null || packageName.trim().isEmpty())
+                ? null
+                : packageName.trim();
         this.name = name;
         this.bodyText = bodyText;
         this.declaration = declaration;
@@ -62,6 +75,9 @@ public class MethodInfo {
     }
 
     public String getClassName() { return className; }
+
+    /** The declaring package, or null when the source declares none. */
+    public String getPackageName() { return packageName; }
     public String getName() { return name; }
     public String getBodyText() { return bodyText; }
     public String getDeclaration() { return declaration; }
