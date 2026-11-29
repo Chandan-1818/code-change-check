@@ -1,6 +1,81 @@
 # Implementation status (evidence-based)
 
-Latest (2026-11-29, branch feature/complete-live-demo): **Regression test execution and reporting
+Latest (2026-11-29, branch feature/complete-live-demo): **TASK 1 — dependency analysis and change
+impact detection** — VERIFIED. The engine now resolves call edges by declaring class and hierarchy at
+EVERY hop, not only the first, so identically named methods in different classes no longer collide.
+Weaknesses found and their root causes:
+
+1. **Cross-class name collisions (root cause).** `DependencyGraph`/`MethodNode` identity is
+   `className + methodName`, and the reverse lookups (`getCallersByMethodName*`) matched a callee by
+   *name across every class*. Once the builder could resolve callee classes (M2), a change to
+   `Aa.m` still reached a caller of an unrelated `Bb.m`, because the lookup never consulted the
+   resolved class. Fix: a new class/hierarchy-scoped lookup `DependencyGraph.getCallersScoped(...)`,
+   used by `ImpactAnalyzer` at every hop with an `acceptableClasses` set =
+   {declaring class} ∪ {supertypes that declare the method} ∪ {`UNKNOWN`}. `UNKNOWN` is always kept,
+   so recall is never reduced; only a caller that provably targets a *different declared class* is
+   dropped.
+
+2. **Only the first hop used arity/type precision (root cause).** `ImpactAnalyzer.callersOf` applied
+   the seed arity/parameter types at depth 1 and fell back to plain by-name matching afterwards. With
+   the scoped lookup, class/hierarchy narrowing now applies at every hop; arity/type narrowing remains
+   limited to the first hop because a transitive caller's overload is not known.
+
+3. **Inheritance/interface resolution was a side effect of over-matching (root cause).**
+   `TypeIndex.subtypesOf`/`allDeclaredMethodNames` existed but were dead code, so a change to an
+   override / an implementation was only reached because *every* same-named method was matched. Fix: a
+   purpose-built `TypeIndex.supertypesDeclaring(type, method)` drives the hierarchy part of the
+   acceptable-class set, so a call through a `Base`/interface reference is kept deliberately (an
+   override may dispatch to the changed class), while unrelated classes are still excluded.
+
+4. **The direct/transitive invariant could be violated (root cause).** The two label sets are disjoint
+   per changed member, but a method directly impacted by one change and transitively by another was
+   counted in both after aggregation, breaking `|impacted| == |direct| + |transitive|`. Fix:
+   `ChangeImpactAnalyzer` removes the directly-impacted labels from the transitive set (a method
+   directly affected by any change is reported as direct). The changed method itself is never counted
+   as impacted — it is the seed and is pre-marked visited.
+
+5. **The graph build was not robust to unparsable input (root cause).** `DependencyGraphBuilder`
+   called `StaticJavaParser.parse` unguarded, so one invalid source aborted the whole build. Fix: the
+   parse is wrapped per source and an unparsable file contributes no edges, matching `TypeIndex.build`;
+   the orchestrator still records it and falls back conservatively. `DependencyGraph.UNKNOWN_CLASS` is
+   now the single shared sentinel.
+
+Preserved (verified, unchanged): cycle termination via the visited-set, seed exclusion, duplicate-edge
+collapse, configurable depth with truncation reporting, and the `UNKNOWN` name-based fallback for
+unresolved receivers.
+
+Files changed (production): `graph/DependencyGraph.java` (shared `UNKNOWN_CLASS`, `getCallersScoped`,
+`constructorClasses`; the three name/arity/type lookups and the two constructor lookups now delegate to
+it), `graph/TypeIndex.java` (`supertypesDeclaring`), `graph/DependencyGraphBuilder.java` (shared
+sentinel + graceful parse), `impact/ImpactAnalyzer.java` (class/hierarchy scoping at every hop via
+`acceptableClasses`), `impact/ChangeImpactAnalyzer.java` (disjoint direct/transitive labels),
+`impact/TestSelectionReport.java` (`getImpactedClasses`).
+
+Regression tests added: `impact/DependencyImpactScenariosTest` (21 tests) covering same-class,
+cross-class, multiple callers, A→B→C transitivity, cyclic (`@Timeout`), overloaded, same-name-in-
+different-classes, static calls, constructor/object-creation, inheritance, interface, unresolved
+external, no-dependency, multiple changed methods, direct/transitive classification + invariant, max
+depth + truncation, plus duplicate-edge collapse, self-recursion, unparsable-source degradation,
+same-arity overload identity and `getImpactedClasses`. Every test asserts real graph edges
+(`getCallees`) and real `Class#method` impacted identifiers. `impact/ControlledProjectImpactValidationTest`
+(1 test) is the Phase 6 end-to-end validation on a throwaway Git repo with a known structure
+(`ServiceTest.testManager → Manager.run → Service.compute → Service.helper`): it modifies exactly
+`Service.helper` and asserts direct = {`Service#compute`}, transitive = {`Manager#run`}, the invariant,
+impacted classes = {Service, Manager}, the two reaching tests selected, and the unrelated method/test
+NOT impacted.
+
+Full suite `mvn -B test` on JDK 23.0.2 (compiled to target 17): **448 run, 0 failures, 0 errors, 0
+skipped, BUILD SUCCESS** (426 before + 22 new). Evidence:
+docs/verification/2026-11-29-dependency-impact-full-test.log. Remaining limitations: `MethodNode`
+identity is still `className + methodName` (overloads collapse to one node; arity/type narrowing is
+applied to the *edges*, not to node identity); `TypeIndex` identifies types by simple name, so two
+same-named types in different packages can be conflated; there are no field/data-dependency edges (two
+methods touching the same field have no statically-established ordering, so adding such edges would
+inflate impact counts — recorded as a deliberate limitation, not a bug); and class/hierarchy scoping
+relies on the revision-declared types, so a receiver whose type is external stays `UNKNOWN` (matched
+by name, conservatively).
+
+Previous (2026-11-29, branch feature/complete-live-demo): **Regression test execution and reporting
 fixes** — VERIFIED. Diagnosed and fixed the inconsistencies observed when running the tool against
 `https://github.com/Chandan-1818/java-sample-1.git` (base `5f54387`, target `c3c0d69`, changed method
 `BankAccount#withdraw`) with `--generate --execute`. Root causes and fixes:
@@ -407,7 +482,7 @@ nothing). GAP-17 CLOSED.
 | Method change detection | IN PROGRESS | MethodChangeDetectorSafetyTest, NonMethodChangeDetectorTest pass | name-only identity (GAP-01, 06) |
 | Member identity + arity-aware selection + constructors (H3) | VERIFIED | MemberIdTest, DependencyGraphArityTest, MemberChangeDetectorTest, MemberAwareSelectionIntegrationTest in docs/verification/2026-11-01-mvn-test-h3.txt | same-arity overloads collapse (GAP-01 partial); callee UNKNOWN (GAP-06); inheritance/override edges (GAP-05 partial) |
 | Class-level + build/resource triggers (H4) | VERIFIED | ChangedFileClassifierTest, NonMethodChangeDetectorTest, ChangeImpactAnalyzerBuildResourceFallbackTest in docs/verification/2026-11-01-mvn-test-h4.txt | build/resource changes only escalated, not analysed (GAP-04 partial); class-header triggers additive-only (GAP-03 partial) |
-| Dependency graph, impact, selection | IN PROGRESS | tests pass | GAP-05, GAP-13 (partial) |
+| Dependency graph, impact, selection | VERIFIED (TASK 1) | DependencyImpactScenariosTest (21 tests) + ControlledProjectImpactValidationTest in docs/verification/2026-11-29-dependency-impact-full-test.log (448 tests green) | class/hierarchy-scoped edges at every hop, disjoint direct/transitive sets, graceful parse; still open: name-based node identity (GAP-01 partial), no field/data edges, TypeIndex simple-name identity |
 | Test discovery (H7) | VERIFIED | TestSourceProviderTest, H7TestDiscoveryIntegrationTest, ImpactSetExplanationChainTest in docs/verification/2026-11-01-mvn-test-h7.txt | enum/record test containers not inspected (GAP-13 partial); callee UNKNOWN in explanation chain (GAP-06) |
 | Impact depth configurable + truncation reporting (H6) | VERIFIED | ImpactAnalyzerDepthTest, SelectTestsCliTruncationTest in docs/verification/2026-11-01-mvn-test-h6.txt | GAP-07 closed by H6 |
 | CLI tools, test execution | IN PROGRESS | tests pass | enum/record discovery (GAP-13 partial) |

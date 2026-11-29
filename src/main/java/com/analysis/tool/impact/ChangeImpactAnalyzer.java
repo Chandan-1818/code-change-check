@@ -492,6 +492,14 @@ public class ChangeImpactAnalyzer {
                 selectedTestIdentifiers.add(discovery.identifierOf(testNode));
             }
 
+            // The direct and transitive sets are disjoint per changed member
+            // (the reverse BFS visited-set guarantees it), but a method can be
+            // directly impacted by one change and transitively by another. When
+            // that happens the method is classified as DIRECTLY impacted, so the
+            // two reported sets stay disjoint and the invariant
+            // |impacted| == |direct| + |transitive| holds exactly.
+            transitivelyImpactedLabels.removeAll(directlyImpactedLabels);
+
             return new TestSelectionReport(
                     selectedTests,
                     selectedTestIdentifiers,

@@ -4,6 +4,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 
 /**
  * Result of a test-selection run.
@@ -227,4 +228,25 @@ public class TestSelectionReport {
     public Set<String> getDirectlyImpactedMethods() { return directlyImpactedMethods; }
     /** Subset of the impacted methods reached only through a chain of calls. */
     public Set<String> getTransitivelyImpactedMethods() { return transitivelyImpactedMethods; }
+
+    /**
+     * Classes containing a changed, directly impacted, or transitively
+     * impacted method, derived from the "Class#member" identifiers. The class
+     * of a changed member is included because the change is anchored there.
+     */
+    public Set<String> getImpactedClasses() {
+        Set<String> classes = new TreeSet<>();
+        for (String label : changedMembers) {
+            classes.add(classOfLabel(label));
+        }
+        for (String label : impactedMethods) {
+            classes.add(classOfLabel(label));
+        }
+        return classes;
+    }
+
+    private static String classOfLabel(String label) {
+        int hash = label.indexOf('#');
+        return hash < 0 ? label : label.substring(0, hash);
+    }
 }

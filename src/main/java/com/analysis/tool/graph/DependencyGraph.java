@@ -18,6 +18,14 @@ import java.util.Set;
  */
 public class DependencyGraph {
 
+    /**
+     * Sentinel class name used when a callee's declaring class could not be
+     * named (an unresolved/unsupported receiver). A caller whose edge points at
+     * this class is still a legitimate caller of any method of that name, so
+     * class-scoped lookups always keep it (conservative; never hides a change).
+     */
+    public static final String UNKNOWN_CLASS = "UNKNOWN";
+
     private final Map<MethodNode, Set<MethodNode>> callees = new HashMap<>();
     private final Map<MethodNode, Set<MethodNode>> callers = new HashMap<>();
 
@@ -235,13 +243,8 @@ public class DependencyGraph {
      * method. This method bridges that gap for multi-hop traversal.
      */
     public Set<MethodNode> getCallersByMethodName(String methodName) {
-        Set<MethodNode> result = new HashSet<>();
-        for (MethodNode node : getAllNodes()) {
-            if (node.getMethodName().equals(methodName)) {
-                result.addAll(getCallers(node));
-            }
-        }
-        return result;
+        return getCallersScoped(methodName, MemberId.UNKNOWN_ARITY,
+                Collections.<String>emptyList(), null);
     }
 
     /**
@@ -256,18 +259,8 @@ public class DependencyGraph {
      * returned, because excluding it could hide a genuinely affected test.
      */
     public Set<MethodNode> getCallersByMethodNameAndArity(String methodName, int arity) {
-        Set<MethodNode> result = new HashSet<>();
-        for (MethodNode node : getAllNodes()) {
-            if (!node.getMethodName().equals(methodName)) {
-                continue;
-            }
-            for (MethodNode caller : getCallers(node)) {
-                if (arityMatches(aritiesOf(caller, node), arity)) {
-                    result.add(caller);
-                }
-            }
-        }
-        return result;
+        return getCallersScoped(methodName, arity,
+                Collections.<String>emptyList(), null);
     }
 
     /**
@@ -290,22 +283,8 @@ public class DependencyGraph {
      *              {@link MemberId#UNKNOWN_ARITY} (-1) to include every arity.
      */
     public Set<MethodNode> getConstructorCallers(String className, int arity) {
-        Set<MethodNode> result = new HashSet<>();
-        for (MethodNode node : getAllNodes()) {
-            if (!MemberId.CONSTRUCTOR_NAME.equals(node.getMethodName())) {
-                continue;
-            }
-            if (!node.getClassName().equals(className)
-                    && !"UNKNOWN".equals(node.getClassName())) {
-                continue;
-            }
-            for (MethodNode caller : getCallers(node)) {
-                if (arityMatches(aritiesOf(caller, node), arity)) {
-                    result.add(caller);
-                }
-            }
-        }
-        return result;
+        return getCallersScoped(MemberId.CONSTRUCTOR_NAME, arity,
+                Collections.<String>emptyList(), constructorClasses(className));
     }
 
     /**
@@ -323,22 +302,16 @@ public class DependencyGraph {
     public Set<MethodNode> getConstructorCallersByTypes(
             String className, int arity, List<String> declaredParameterTypes) {
 
-        Set<MethodNode> result = new HashSet<>();
-        for (MethodNode node : getAllNodes()) {
-            if (!MemberId.CONSTRUCTOR_NAME.equals(node.getMethodName())) {
-                continue;
-            }
-            if (!node.getClassName().equals(className)
-                    && !"UNKNOWN".equals(node.getClassName())) {
-                continue;
-            }
-            for (MethodNode caller : getCallers(node)) {
-                if (edgeMatches(caller, node, arity, declaredParameterTypes)) {
-                    result.add(caller);
-                }
-            }
-        }
-        return result;
+        return getCallersScoped(MemberId.CONSTRUCTOR_NAME, arity,
+                declaredParameterTypes, constructorClasses(className));
+    }
+
+    /** The declaring classes a constructor caller of {@code className} may belong to. */
+    private static Set<String> constructorClasses(String className) {
+        Set<String> classes = new HashSet<>();
+        classes.add(className);
+        classes.add(UNKNOWN_CLASS);
+        return classes;
     }
 
     /**
@@ -365,9 +338,45 @@ public class DependencyGraph {
     public Set<MethodNode> getCallersByMethodNameAndTypes(
             String methodName, int arity, List<String> declaredParameterTypes) {
 
+        return getCallersScoped(methodName, arity, declaredParameterTypes, null);
+    }
+
+    /**
+     * Returns the methods that directly call ANY node whose method name and
+     * call-site arity/argument types are compatible with the query, optionally
+     * restricted to a set of acceptable declaring classes (M2, hierarchy-aware).
+     *
+     * Class scoping is the mechanism that stops several classes that declare a
+     * method of the same name from colliding: when the changed member's class is
+     * known, the caller lookup keeps only edges whose callee class is one of
+     * {@code acceptableClasses} - the changed class itself, its supertypes that
+     * declare the method (a call through a supertype reference may dispatch to an
+     * override), and the unresolved {@link #UNKNOWN_CLASS} (a receiver whose type
+     * is not in the revision). Passing {@code null} keeps every class (the
+     * historical name-based behaviour), which is what an UNKNOWN changed class
+     * uses.
+     *
+     * @param arity                  the changed member's arity, or
+     *                               {@link MemberId#UNKNOWN_ARITY} to not narrow.
+     * @param declaredParameterTypes the changed member's declared parameter
+     *                               types, or an empty list to not narrow.
+     * @param acceptableClasses      the declared classes a matching callee node
+     *                               may belong to, or {@code null} for any class.
+     */
+    public Set<MethodNode> getCallersScoped(
+            String methodName, int arity, List<String> declaredParameterTypes,
+            Set<String> acceptableClasses) {
+
         Set<MethodNode> result = new HashSet<>();
+        if (methodName == null) {
+            return result;
+        }
         for (MethodNode node : getAllNodes()) {
             if (!node.getMethodName().equals(methodName)) {
+                continue;
+            }
+            if (acceptableClasses != null
+                    && !acceptableClasses.contains(node.getClassName())) {
                 continue;
             }
             for (MethodNode caller : getCallers(node)) {

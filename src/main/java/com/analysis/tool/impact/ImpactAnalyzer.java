@@ -3,6 +3,7 @@ package com.analysis.tool.impact;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
@@ -12,6 +13,7 @@ import java.util.Set;
 import com.analysis.tool.graph.DependencyGraph;
 import com.analysis.tool.graph.MemberId;
 import com.analysis.tool.graph.MethodNode;
+import com.analysis.tool.graph.TypeIndex;
 
 /**
  * Performs reverse BFS over a DependencyGraph to find every method
@@ -19,22 +21,35 @@ import com.analysis.tool.graph.MethodNode;
  *
  * Two entry points:
  * - analyzeImpact(graph, changedMethodNames[, maxDepth]) matches by method
- *   NAME only at every level of the traversal. This is required because
- *   callee class names are frequently recorded as "UNKNOWN" (no Symbol
- *   Solver configured): without name-based matching at every hop, a node like
- *   UNKNOWN.compute (an unresolved callee reference) and the real
- *   Calculator.compute node would be treated as unrelated, silently
- *   truncating multi-hop chains at the first unresolved boundary.
+ *   name and, at each hop, by the resolved declaring class of the changed
+ *   node (see below). The name match is kept for a node whose class is
+ *   UNKNOWN, because callee class names are frequently unresolved (no Symbol
+ *   Solver configured): a node like UNKNOWN.compute (an unresolved callee
+ *   reference) and the real Calculator.compute node would otherwise be
+ *   treated as unrelated, silently truncating multi-hop chains.
  *
  * - analyzeImpact(graph, changedMembers, maxDepth) takes MemberIds, so the
- *   changed member's class and arity are known. The FIRST hop can then be
- *   narrowed to callers whose call-site arity matches the changed member,
- *   which stops a change to one overload from selecting tests that only call
- *   a different-arity overload. Deeper hops stay name-based (node identity
- *   is name-only), so recall is never reduced beyond that first hop.
+ *   changed member's class AND arity are known, which additionally narrows
+ *   the FIRST hop by call-site arity/argument types. This stops a change to
+ *   one overload from selecting tests that only call a different-arity or
+ *   different-typed overload.
+ *
+ * Class scoping (T1, every hop). When the current node's declaring class is
+ * known, the reverse hop keeps only callers whose edge callee class is that
+ * class, one of its supertypes that declares the method (a call through a
+ * supertype/interface reference may dispatch to an override), or the
+ * unresolved UNKNOWN class. A caller that provably targets a DIFFERENT
+ * declared class is therefore dropped, so several classes that declare a
+ * method of the same name no longer collide. Unresolved edges are always
+ * kept, so recall is never reduced by this narrowing.
  *
  * Cycle-safe: a visited-set prevents infinite loops and re-processing of
- * already-impacted nodes, so traversal always terminates.
+ * already-impacted nodes, so traversal always terminates. The changed seeds
+ * are pre-marked visited, so a method can never be counted as impacted by its
+ * own change, even through a self-call or a cycle.
+ *
+ * Direction: edges are caller -> callee ("the caller depends on the callee"),
+ * so impact runs along the REVERSE edges (callers) from the changed method.
  *
  * Depth is unlimited by default (D-04): the whole reverse-reachable set is
  * returned. A caller may instead request a maximum depth; when such a limit
@@ -209,28 +224,71 @@ public class ImpactAnalyzer {
             Map<MethodNode, Integer> seedArities,
             Map<MethodNode, List<String>> seedParameterTypes) {
 
-        if (depth == 1) {
+        String className = current.getClassName();
+        String methodName = current.getMethodName();
+
+        // A constructor's class is resolved ("new X(...)"), so it must be
+        // matched by class, not by the "<init>" name shared by every class.
+        if (MemberId.CONSTRUCTOR_NAME.equals(methodName)
+                && !DependencyGraph.UNKNOWN_CLASS.equals(className)) {
             Integer arity = seedArities.get(current);
-            // A constructor's class is resolved ("new X(...)"), so it must be
-            // matched by class, not by the "<init>" name shared by every class.
-            if (MemberId.CONSTRUCTOR_NAME.equals(current.getMethodName())
-                    && !"UNKNOWN".equals(current.getClassName())) {
-                return graph.getConstructorCallers(
-                        current.getClassName(),
-                        arity == null ? MemberId.UNKNOWN_ARITY : arity);
-            }
+            return graph.getConstructorCallers(
+                    className, arity == null ? MemberId.UNKNOWN_ARITY : arity);
+        }
+
+        // A known declaring class enables class- and hierarchy-scoped matching
+        // at EVERY hop (not only the first): a change to C.m reaches callers of
+        // C.m, of C's supertypes that declare m (a call through a supertype or
+        // interface reference may dispatch to C.m), and of the unresolved
+        // UNKNOWN.m. An unknown class keeps the historical name-based matching,
+        // because no narrower information is available.
+        Set<String> acceptableClasses = acceptableClasses(graph, current);
+        Integer arity = depth == 1 ? seedArities.get(current) : null;
+        List<String> declaredTypes = depth == 1 ? seedParameterTypes.get(current) : null;
+
+        if (acceptableClasses == null) {
             if (arity != null && arity >= 0) {
-                List<String> declaredTypes = seedParameterTypes.get(current);
                 if (declaredTypes != null && !declaredTypes.isEmpty()) {
                     // Same-arity overloads: narrow by the changed member's
                     // declared parameter types (M1).
-                    return graph.getCallersByMethodNameAndTypes(
-                            current.getMethodName(), arity, declaredTypes);
+                    return graph.getCallersByMethodNameAndTypes(methodName, arity, declaredTypes);
                 }
-                return graph.getCallersByMethodNameAndArity(current.getMethodName(), arity);
+                return graph.getCallersByMethodNameAndArity(methodName, arity);
             }
+            return graph.getCallersByMethodName(methodName);
         }
-        return graph.getCallersByMethodName(current.getMethodName());
+
+        int narrowArity = arity != null && arity >= 0 ? arity : MemberId.UNKNOWN_ARITY;
+        List<String> narrowTypes = declaredTypes == null
+                ? Collections.<String>emptyList() : declaredTypes;
+        return graph.getCallersScoped(methodName, narrowArity, narrowTypes, acceptableClasses);
+    }
+
+    /**
+     * The declaring classes a caller of {@code current} may legitimately belong
+     * to, or null when {@code current}'s class is unresolved (UNKNOWN) and
+     * matching must stay name-based. The set is the class itself, its transitive
+     * supertypes that declare the method, and the unresolved UNKNOWN class.
+     *
+     * Keeping UNKNOWN is deliberate and conservative: a receiver whose type is
+     * not in the analysed revision may still be this class, so dropping it could
+     * hide a genuinely affected caller. Only a caller that provably targets a
+     * DIFFERENT declared class is removed, which is exactly the cross-class
+     * collision this set exists to prevent.
+     */
+    private static Set<String> acceptableClasses(DependencyGraph graph, MethodNode current) {
+        String className = current.getClassName();
+        if (DependencyGraph.UNKNOWN_CLASS.equals(className)) {
+            return null;
+        }
+        Set<String> classes = new LinkedHashSet<>();
+        classes.add(className);
+        classes.add(DependencyGraph.UNKNOWN_CLASS);
+        TypeIndex typeIndex = graph.getTypeIndex();
+        if (typeIndex != null) {
+            classes.addAll(typeIndex.supertypesDeclaring(className, current.getMethodName()));
+        }
+        return classes;
     }
 
     private boolean hasUnexploredCaller(

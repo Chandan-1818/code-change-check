@@ -66,7 +66,7 @@ import com.github.javaparser.ast.stmt.ExplicitConstructorInvocationStmt;
 public class DependencyGraphBuilder {
 
     /** Sentinel class name used when no declaring class could be named. */
-    private static final String UNKNOWN_CLASS = "UNKNOWN";
+    private static final String UNKNOWN_CLASS = DependencyGraph.UNKNOWN_CLASS;
 
     /**
      * Builds a graph from a single source file.
@@ -91,8 +91,16 @@ public class DependencyGraphBuilder {
         graph.setTypeIndex(typeIndex);
 
         for (String javaSourceCode : javaSourceCodes) {
-            CompilationUnit compilationUnit =
-                    StaticJavaParser.parse(javaSourceCode);
+            CompilationUnit compilationUnit;
+            try {
+                compilationUnit = StaticJavaParser.parse(javaSourceCode);
+            } catch (RuntimeException e) {
+                // A source that cannot be parsed contributes no edges; the
+                // revision is analysed as partially resolvable rather than
+                // failing outright (the orchestrator records such files and
+                // falls back conservatively). This mirrors TypeIndex.build.
+                continue;
+            }
 
             ImportContext imports = ImportContext.of(compilationUnit);
 

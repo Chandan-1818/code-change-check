@@ -358,6 +358,33 @@ public final class TypeIndex {
     }
 
     /**
+     * Simple names of the transitive supertypes of a type (excluding the type
+     * itself) that declare a method of the given name.
+     *
+     * A call site written against one of these supertypes - e.g.
+     * {@code Base b = ...; b.m();} - may dispatch at runtime to the given
+     * type's overriding {@code m}. Impact analysis therefore keeps such callers
+     * when the override changes, so an overridden method reached through a
+     * supertype (or interface) reference is not lost.
+     */
+    public Set<String> supertypesDeclaring(String simpleOrQualified, String methodName) {
+        Set<String> result = new LinkedHashSet<>();
+        if (methodName == null || methodName.isEmpty()) {
+            return result;
+        }
+        String self = MemberId.simpleTypeName(simpleOrQualified);
+        for (String type : selfAndSupertypes(simpleOrQualified)) {
+            if (type.equals(self)) {
+                continue;
+            }
+            if (declaresMethod(type, methodName)) {
+                result.add(type);
+            }
+        }
+        return result;
+    }
+
+    /**
      * The nearest declared type (the type itself first, then each supertype)
      * that declares a method of this name, or null when none of them does. A
      * call with no receiver, or a {@code this}/{@code super} call, resolves to
