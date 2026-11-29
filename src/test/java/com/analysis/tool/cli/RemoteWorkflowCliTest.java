@@ -146,6 +146,25 @@ class RemoteWorkflowCliTest {
         assertTrue(result.out.contains("Target revision: " + commits[1]), result.out);
     }
 
+    /**
+     * Regression for the live-demo inconsistency where the report printed
+     * "Directly impacted methods: 0" and "Transitively impacted methods: 0"
+     * but the FINAL RESULT claimed "1 impacted method(s)". The changed method
+     * is the change, not an impact, so the summary count must be zero here
+     * (nothing else calls Calculator#add).
+     */
+    @Test
+    void shouldNotReportTheChangedMethodAsImpactedInTheSummary() throws Exception {
+        initJavaRepository(true);
+        Result result = runCli("--url=" + repoUrl());
+
+        assertEquals(0, result.exitCode, result.err);
+        assertTrue(result.out.contains("Directly impacted methods: 0"), result.out);
+        assertTrue(result.out.contains("Transitively impacted methods: 0"), result.out);
+        assertTrue(result.out.contains("1 changed method(s) and 0 impacted method(s) were identified"),
+                "The summary must agree with the empty impacted set. Actual: " + result.out);
+    }
+
     @Test
     void shouldRejectAnUnresolvableRevisionWithExitCodeOne() throws Exception {
         initJavaRepository(true);

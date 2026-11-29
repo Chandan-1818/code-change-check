@@ -1,5 +1,60 @@
 # Implementation status (evidence-based)
 
+Latest (2026-11-29, branch feature/complete-live-demo): **Regression test execution and reporting
+fixes** — VERIFIED. Diagnosed and fixed the inconsistencies observed when running the tool against
+`https://github.com/Chandan-1818/java-sample-1.git` (base `5f54387`, target `c3c0d69`, changed method
+`BankAccount#withdraw`) with `--generate --execute`. Root causes and fixes:
+
+1. **The impact summary counted the change itself as an impact (Objective 6).** `ChangeImpactAnalyzer`
+   built the reported `impactedMethods` from the full reverse-BFS set, which *includes the changed member
+   (the seed)*, while the direct/transitive split deliberately excluded it — so the report printed
+   "Directly impacted methods: 0" and "Transitively impacted methods: 0" yet the final summary claimed
+   "1 impacted method". Fix: `impactedMethods` is now exactly
+   `directlyImpactedMethods ∪ transitivelyImpactedMethods`, and the changed member is excluded
+   (`ChangeImpactAnalyzer.java` L445–L465). The seed is still used for *test selection* through
+   `impactedNodes(...)`, so selection is unchanged; `TestSelectionReport#impactedMethods` javadoc now
+   states the invariant.
+
+2. **Test generation characterised unrelated production classes (Objectives 1, 5).** `TestGenerator`
+   generated characterisation tests for *every* production method (48 methods across 3 files), none of
+   which the change affected, so no generated test was ever selected — and the run still copied one
+   unrelated generated file into the checkout and reported "0 / 0 confirmed". Fix: `TestGenerator.generate`
+   now takes an `includedClassNames` set; `AnalysisWorkflow` and `SelectTestsCli` first run a probe
+   analysis (without generated tests), derive the eligible classes = changed ∪ impacted classes, and
+   generate only for those. When there is no eligible class, generation is skipped with an explanation.
+
+3. **The isolated checkout received unselected generated files (Objectives 7, isolation).** `runExecution`
+   now copies only the generated files that hold a *selected* generated test
+   (`selectedGeneratedFiles(...)`), so Maven never compiles a generated class the selection did not ask
+   for and the execution report can never contradict the selection.
+
+4. **The 21 generation failures (Objective 4)** are the generator's manifest `skipped` methods (13 it
+   cannot characterise) plus `droppedCases` (8 cases with no usable oracle) summed across all production
+   classes. After scoping they become 8 for the single eligible class (`BankAccount`), and 0 test methods
+   are produced because `withdraw`/`deposit` are unsupported by the characteriser — reported truthfully.
+
+5. **Maven output parsing (Objectives 8, 9).** `TestRunner`/`SurefireReportParser` already prefer the
+   Surefire `TEST-*.xml` reports, fall back to the console summary, and only mark a generated test as
+   executed when Surefire actually names it — verified correct, unchanged. The report therefore never
+   claims a generated test ran without report evidence.
+
+6. **The 5 execution failures/errors (Objective 10)** are genuine and come from the injected fault in the
+   external sample (`BankAccount#withdraw` adds a flat `+1.0` fee), not from the tool; the run preserves
+   its execution logs for inspection.
+
+Regression tests added: `ChangeImpactAnalyzerReportIntegrationTest#shouldNeverCountAChangedMethodAsImpactedAndSplitMustAgree`,
+`TestGeneratorTest#scopesEmissionToTheRequestedClasses`, `SelectTestsCliGeneratedFileSelectionTest`
+(3 tests) and `RemoteWorkflowCliTest#shouldNotReportTheChangedMethodAsImpactedInTheSummary` — 6 new tests.
+Full suite `mvn -B test` on JDK 23.0.2 (compiled to target 17): **426 run, 0 failures, 0 errors, 0 skipped,
+BUILD SUCCESS, 10:39 min**; evidence: docs/verification/2026-11-29-regression-fix-full-test.log. Demo
+re-run of java-sample-1 (`5f54387→c3c0d69`, `--generate --execute --yes`): the report is now consistent —
+"Directly impacted methods: 0", "Transitively impacted methods: 0", FINAL RESULT "1 changed method(s) and
+0 impacted method(s)", "Generated tests executed: 0 / 0 confirmed by Maven", and the selected run executes
+9 tests (a subset of the 65) rather than the full suite; evidence:
+docs/verification/2026-11-29-regression-fix-demo.txt. Remaining limitation: the characteriser still cannot
+produce an oracle for `BankAccount`'s stateful/void methods, so no generated test yet covers the changed
+method in this sample (a gap previously masked by 48 unrelated tests).
+
 Latest (2026-11-03, branch feature/complete-live-demo, HEAD 3c15535): **M0 — repository audit and
 baseline verification (MASTER prompt M0–M10)**. Read-only audit; no production code was modified.
 Verified against the actual repository: branch `feature/complete-live-demo`, HEAD `3c15535`

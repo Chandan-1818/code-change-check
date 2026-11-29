@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -37,6 +38,14 @@ public class TestGeneratorTest {
           + "}\n";
 
     private static final String FILE = "src/test/java/rts/generated/CalculatorGeneratedTest.java";
+
+    private static final String HELPER_FILE = "src/test/java/rts/generated/HelperGeneratedTest.java";
+
+    private static final String HELPER =
+            "package demo;\n"
+          + "public class Helper {\n"
+          + "    public int twice(int a) { return a * 2; }\n"
+          + "}\n";
 
     @TempDir
     Path tempDir;
@@ -63,6 +72,40 @@ public class TestGeneratorTest {
         assertTrue(Files.exists(dir.resolve("manifest.json")));
 
         assertCompiles(dir.resolve(FILE));
+    }
+
+    /**
+     * Regression for the live-demo defect where a change to one method
+     * generated tests for every production class (48 unrelated methods). A
+     * non-null eligible set restricts emission to exactly those classes; an
+     * empty set emits nothing at all, so a change that touches no analysable
+     * class never characterises the whole codebase.
+     */
+    @Test
+    public void scopesEmissionToTheRequestedClasses() throws Exception {
+        List<String> sources = List.of(CALCULATOR, HELPER);
+
+        // Unrestricted (null): every supported class is characterised.
+        TestEmitter.Result unrestricted = new TestGenerator().generate(sources, "demo", "abc1234", "");
+        assertTrue(unrestricted.getFiles().containsKey(FILE),
+                "unrestricted generation must characterise Calculator: " + unrestricted.getFiles().keySet());
+        assertTrue(unrestricted.getFiles().containsKey(HELPER_FILE),
+                "unrestricted generation must characterise Helper: " + unrestricted.getFiles().keySet());
+
+        // Scoped to Calculator only: Helper is never characterised.
+        TestEmitter.Result scoped = new TestGenerator()
+                .generate(sources, "demo", "abc1234", "", Set.of("Calculator"));
+        assertEquals(Set.of(FILE), scoped.getFiles().keySet(),
+                "only the eligible class may be characterised");
+        assertTrue(scoped.getFiles().get(FILE).contains("gen_Calculator_divide_01"),
+                scoped.getFiles().get(FILE));
+
+        // Scoped to no class: nothing is emitted.
+        TestEmitter.Result none = new TestGenerator()
+                .generate(sources, "demo", "abc1234", "", Set.<String>of());
+        assertTrue(none.getFiles().isEmpty(),
+                "an empty eligible set must emit no test, not the whole codebase: "
+                        + none.getFiles().keySet());
     }
 
     private void assertCompiles(Path generatedTest) throws Exception {

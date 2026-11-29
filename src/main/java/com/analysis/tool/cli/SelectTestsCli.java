@@ -8,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -312,46 +313,67 @@ public class SelectTestsCli {
                 changedFilePaths.add(file.getPath());
             }
 
-            // Step 5 (optional): reuse the existing test generator.
-            String generationSummary = null;
-            if (generate) {
-                Path outRoot = Paths.get(outDir);
-                String projectName = new File(repoPath).getAbsoluteFile().getName();
-                List<String> productionSources = GenerateTestsCli.readProductionSources(repoPath, newRevision);
-                if (productionSources.isEmpty()) {
-                    err.println("Generation failed: no .java files under src/main/java at " + newRevision);
-                    return 2;
-                }
-                // Resolve the target revision's own Maven classpath, so the oracle
-                // capture compiles production sources that use Spring/Hibernate.
-                String projectClasspath;
-                try {
-                    projectClasspath = new MavenClasspathResolver().resolve(repoPath, newRevision);
-                } catch (IOException e) {
-                    err.println("Generation failed: " + e.getMessage());
-                    return 2;
-                }
-                TestEmitter.Result genResult =
-                        new TestGenerator().generate(productionSources, projectName, newRevision, projectClasspath);
-                Path written = new GeneratedTestWriter().write(outRoot, projectName, newRevision, genResult);
-                for (Map.Entry<String, String> entry : genResult.getFiles().entrySet()) {
-                    generatedTestFiles.put(fileName(entry.getKey()), entry.getValue());
-                }
-                generationSummary = genResult.getGeneratedCount() + " generated test method(s) from "
-                        + productionSources.size() + " production file(s), written to " + written;
-            }
-
-            List<String> generatedSources = new ArrayList<>(generatedTestFiles.values());
-
             boolean autoDiscovered = mappings.isEmpty();
             if (autoDiscovered) {
                 mappings = discoverMappings(repoPath, oldRevision, newRevision);
             }
 
-            // Steps 3-4: reuse the single analysis pipeline.
-            TestSelectionReport report = new ChangeImpactAnalyzer()
-                    .analyzeTransitively(repoPath, oldRevision, newRevision, mappings, generatedSources,
-                            maxDepth, changedFilePaths);
+            // Steps 3-4: reuse the single analysis pipeline. A first pass
+            // WITHOUT generated tests learns which production classes the
+            // change touches, so generation is scoped to exactly those classes
+            // instead of characterising unrelated production code. The
+            // selection never depends on generated sources, so when there are
+            // none this pass is reused as the final report.
+            TestSelectionReport probe = new ChangeImpactAnalyzer()
+                    .analyzeTransitively(repoPath, oldRevision, newRevision, mappings,
+                            Collections.<String>emptyList(), maxDepth, changedFilePaths);
+
+            // Step 5 (optional): reuse the existing test generator, scoped to
+            // the changed and impacted classes.
+            String generationSummary = null;
+            if (generate) {
+                Set<String> eligibleClassNames = eligibleClassNames(probe);
+                if (eligibleClassNames.isEmpty()) {
+                    generationSummary = "no changed or impacted class at " + newRevision
+                            + ", so no characterisation test was generated";
+                } else {
+                    Path outRoot = Paths.get(outDir);
+                    String projectName = new File(repoPath).getAbsoluteFile().getName();
+                    List<String> productionSources =
+                            GenerateTestsCli.readProductionSources(repoPath, newRevision);
+                    if (productionSources.isEmpty()) {
+                        err.println("Generation failed: no .java files under src/main/java at " + newRevision);
+                        return 2;
+                    }
+                    // Resolve the target revision's own Maven classpath, so the
+                    // oracle capture compiles production sources that use
+                    // Spring/Hibernate.
+                    String projectClasspath;
+                    try {
+                        projectClasspath = new MavenClasspathResolver().resolve(repoPath, newRevision);
+                    } catch (IOException e) {
+                        err.println("Generation failed: " + e.getMessage());
+                        return 2;
+                    }
+                    TestEmitter.Result genResult = new TestGenerator()
+                            .generate(productionSources, projectName, newRevision, projectClasspath,
+                                    eligibleClassNames);
+                    Path written = new GeneratedTestWriter().write(outRoot, projectName, newRevision, genResult);
+                    for (Map.Entry<String, String> entry : genResult.getFiles().entrySet()) {
+                        generatedTestFiles.put(fileName(entry.getKey()), entry.getValue());
+                    }
+                    generationSummary = genResult.getGeneratedCount() + " generated test method(s) in "
+                            + genResult.getFiles().size() + " class(es) for " + eligibleClassNames.size()
+                            + " changed/impacted class(es) from " + productionSources.size()
+                            + " production file(s), written to " + written;
+                }
+            }
+
+            List<String> generatedSources = new ArrayList<>(generatedTestFiles.values());
+            TestSelectionReport report = generatedSources.isEmpty()
+                    ? probe
+                    : new ChangeImpactAnalyzer().analyzeTransitively(repoPath, oldRevision, newRevision,
+                            mappings, generatedSources, maxDepth, changedFilePaths);
 
             Set<String> selectedTestIdentifiers = new TreeSet<>(report.getSelectedTestIdentifiers());
             Set<String> untestedMethods = new TreeSet<>(report.getUntestedChangedMethods());
@@ -544,15 +566,28 @@ public class SelectTestsCli {
         out.println("Executing in an isolated checkout of " + newRevision
                 + " (this launches real Maven builds)...");
 
+        // Which generated tests the selection actually contains. Only the files
+        // holding one of them are copied into the checkout: an unrelated
+        // generated class would be compiled by Maven even though nothing
+        // selected it, so it could break the build for a reason that is not part
+        // of the selection.
+        Set<String> generatedSelected = new TreeSet<>();
+        for (String identifier : selectedTestIdentifiers) {
+            if (isGeneratedTest(identifier, generatedClassNames)) {
+                generatedSelected.add(identifier);
+            }
+        }
+
         try (IsolatedRevisionCheckout checkout = IsolatedRevisionCheckout.open(repoPath, newRevision)) {
-            if (!generatedTestFiles.isEmpty()) {
+            Map<String, String> includedGenerated = selectedGeneratedFiles(generatedTestFiles, generatedSelected);
+            if (!includedGenerated.isEmpty()) {
                 Path destination = checkout.getDirectory().resolve("src/test/java/rts/generated");
                 Files.createDirectories(destination);
-                for (Map.Entry<String, String> entry : generatedTestFiles.entrySet()) {
+                for (Map.Entry<String, String> entry : includedGenerated.entrySet()) {
                     Files.writeString(destination.resolve(entry.getKey()), entry.getValue(),
                             StandardCharsets.UTF_8);
                 }
-                out.println("Included " + generatedTestFiles.size()
+                out.println("Included " + includedGenerated.size()
                         + " generated test file(s) in the isolated checkout (original repository untouched).");
             }
 
@@ -571,12 +606,6 @@ public class SelectTestsCli {
             out.println("Time reduction  : " + String.format("%.1f", metrics.getTimeReductionPercent())
                     + "% (informational - unreliable on small suites due to Maven/JVM startup overhead)");
 
-            Set<String> generatedSelected = new TreeSet<>();
-            for (String identifier : selectedTestIdentifiers) {
-                if (isGeneratedTest(identifier, generatedClassNames)) {
-                    generatedSelected.add(identifier);
-                }
-            }
             int generatedConfirmed = 0;
             if (!generatedSelected.isEmpty()) {
                 out.println("Generated tests selected for execution (" + generatedSelected.size() + "):");
@@ -654,8 +683,63 @@ public class SelectTestsCli {
         return dot >= 0 ? className.substring(dot + 1) : className;
     }
 
+    /**
+     * PHASE 8 "eligible classes": the production classes the change touched,
+     * either directly (changed members) or through the call graph (impacted
+     * methods). A "Class#member" label contributes its class part; an
+     * unresolved "UNKNOWN" class names no real production class and is ignored.
+     * Computed from the real analysis, never hardcoded.
+     */
+    private static Set<String> eligibleClassNames(TestSelectionReport report) {
+        Set<String> classes = new TreeSet<>();
+        for (String member : report.getChangedMembers()) {
+            addClassName(classes, member);
+        }
+        for (String method : report.getImpactedMethods()) {
+            addClassName(classes, method);
+        }
+        return classes;
+    }
+
+    private static void addClassName(Set<String> classes, String identifier) {
+        int hash = identifier.indexOf('#');
+        String className = hash < 0 ? identifier : identifier.substring(0, hash);
+        if (!className.isEmpty() && !"UNKNOWN".equals(className)) {
+            classes.add(className);
+        }
+    }
+
     private static String stripJavaExtension(String fileName) {
         return fileName.endsWith(".java") ? fileName.substring(0, fileName.length() - ".java".length()) : fileName;
+    }
+
+    /**
+     * The generated test files to copy into the isolated checkout: only the
+     * files whose class holds at least one selected generated test. An
+     * unselected generated class is left out so Maven never compiles a test the
+     * selection did not ask for. Keyed on the simple class name, which is how
+     * the Surefire identifier and the file name agree.
+     *
+     * <p>Package-private so the selection rule can be tested without launching
+     * Maven (see the execution tests for the end-to-end path).
+     */
+    static Map<String, String> selectedGeneratedFiles(
+            Map<String, String> generatedTestFiles, Set<String> generatedSelected) {
+
+        Map<String, String> selected = new TreeMap<>();
+        if (generatedTestFiles.isEmpty() || generatedSelected.isEmpty()) {
+            return selected;
+        }
+        Set<String> selectedClasses = new TreeSet<>();
+        for (String identifier : generatedSelected) {
+            selectedClasses.add(simpleClassName(identifier));
+        }
+        for (Map.Entry<String, String> entry : generatedTestFiles.entrySet()) {
+            if (selectedClasses.contains(stripJavaExtension(entry.getKey()))) {
+                selected.put(entry.getKey(), entry.getValue());
+            }
+        }
+        return selected;
     }
 
     private static String fileName(String relativePath) {

@@ -442,23 +442,25 @@ public class ChangeImpactAnalyzer {
 
                 truncated = truncated || impactSet.isTruncated();
 
-                // T3: collect the impacted callers (excluding the test methods,
-                // which are listed separately) for the display.
-                for (MethodNode node : impactedNodes(impactSet)) {
-                    if (!testNodes.contains(node)) {
-                        impactedMethodLabels.add(node.getClassName() + "#" + node.getMethodName());
-                    }
-                }
-
-                // PHASE 11: split the display set into direct and transitive.
+                // PHASE 11: the impacted methods are the callers the change
+                // reaches through the call graph, split into direct and
+                // transitive. The changed member itself is the change, not an
+                // impact, so it is deliberately excluded from this set: the
+                // combined set is exactly direct ∪ transitive, so the report
+                // can never count the change as an impacted method and then
+                // contradict the two split counts.
                 for (MethodNode node : impactSet.getDirectlyImpacted()) {
                     if (!testNodes.contains(node)) {
-                        directlyImpactedLabels.add(node.getClassName() + "#" + node.getMethodName());
+                        String label = node.getClassName() + "#" + node.getMethodName();
+                        directlyImpactedLabels.add(label);
+                        impactedMethodLabels.add(label);
                     }
                 }
                 for (MethodNode node : impactSet.getTransitivelyImpacted().keySet()) {
                     if (!testNodes.contains(node)) {
-                        transitivelyImpactedLabels.add(node.getClassName() + "#" + node.getMethodName());
+                        String label = node.getClassName() + "#" + node.getMethodName();
+                        transitivelyImpactedLabels.add(label);
+                        impactedMethodLabels.add(label);
                     }
                 }
 

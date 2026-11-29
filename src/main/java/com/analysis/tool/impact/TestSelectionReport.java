@@ -37,8 +37,11 @@ import java.util.Set;
  *   member-level detector actually fed into impact analysis.
  * impactedMethods (T3): the methods the change reaches through the call
  *   graph, rendered "Class#method", excluding the test methods themselves.
- *   A callee whose declaring class could not be resolved (no Symbol Solver)
- *   is rendered with the "UNKNOWN" class marker.
+ *   This is exactly the union of directlyImpactedMethods and
+ *   transitivelyImpactedMethods: the changed members are the change, not an
+ *   impact, so they are never counted here. A callee whose declaring class
+ *   could not be resolved (no Symbol Solver) is rendered with the "UNKNOWN"
+ *   class marker.
  */
 public class TestSelectionReport {
 

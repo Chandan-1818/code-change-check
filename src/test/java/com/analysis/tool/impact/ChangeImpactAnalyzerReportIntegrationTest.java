@@ -4,8 +4,11 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
+import java.util.TreeSet;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -79,6 +82,32 @@ public class ChangeImpactAnalyzerReportIntegrationTest {
                 "Expected negate to be reported as untested");
         assertEquals(1, report.getUntestedChangedMethods().size(),
                 "Expected negate to be the only untested changed method");
+    }
+
+    /**
+     * Regression for the live-demo inconsistency where the summary claimed
+     * "1 impacted method" while the report printed 0 directly and 0
+     * transitively impacted. The changed method is the change, not an impact:
+     * it must never appear in the impacted set, and the impacted set must be
+     * exactly the union of the direct and transitive subsets.
+     */
+    @Test
+    public void shouldNeverCountAChangedMethodAsImpactedAndSplitMustAgree() throws Exception {
+        TestSelectionReport report = analyze(VERSION_4_COMMIT, VERSION_5_COMMIT);
+
+        assertTrue(report.getChangedMembers().contains("Multiplier#multiply"),
+                "Expected multiply to be the analysed change; actual: " + report.getChangedMembers());
+        assertFalse(report.getImpactedMethods().contains("Multiplier#multiply"),
+                "A changed method must never be counted as impacted; actual: "
+                        + report.getImpactedMethods());
+
+        Set<String> union = new TreeSet<>();
+        union.addAll(report.getDirectlyImpactedMethods());
+        union.addAll(report.getTransitivelyImpactedMethods());
+        assertEquals(union, report.getImpactedMethods(),
+                "impactedMethods must equal direct union transitive");
+        assertFalse(report.getImpactedMethods().isEmpty(),
+                "The V4->V5 change reaches compute() transitively, so the impacted set is non-empty");
     }
 
     @Test
