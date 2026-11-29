@@ -1,6 +1,99 @@
 # Implementation status (evidence-based)
 
-Latest (2026-11-29, branch feature/complete-live-demo): **TASK 2 — signature-aware method identity,
+Latest (2026-11-29, branch feature/complete-live-demo): **TASK 3 — fully qualified type identity,
+parameter normalisation and overload resolution** — VERIFIED. TASK 2 made identity *signature-aware*
+(class + package + name + declared parameter types) and resolved types by JLS order, but the
+comparison used to decide whether two DECLARED types are the same was still the coarse, package-blind
+`MemberId.possiblyCompatible`. That check answered only "are these two categories interchangeable?"
+(NUM/BOOL/STR/REF), so `com.alpha.Customer` and `com.beta.Customer` — the same simple name in
+different packages — were treated as the same type and a change to one overload also implicated the
+caller of the other. TASK 3 adds a package-aware comparison and routes every DECLARED-type decision
+through it, without weakening the deliberately conservative behaviour used elsewhere.
+
+1. **Same simple name, different packages were conflated (root cause).** TASK 3's reproduction
+   (new `impact/QualifiedOverloadEndToEndTest`) declares
+   `CustomerService.process(com.example.alpha.Customer)` and `process(com.example.beta.Customer)`
+   with callers `Caller.runAlpha()` and `Caller.runBeta()`. Changing **only** the alpha overload
+   reported `[Caller#runAlpha, Caller#runBeta]` before the fix, because
+   `ImpactAnalyzer.signatureMatches` compared the seed's declared types to the node's declared types
+   with `MemberId.possiblyCompatible(declared, declared)`, which returns `true` for any two reference
+   types. Fix: a new `MemberId.sameOrCompatibleType(declared, actual)` performs the category check
+   first and then, only when both sides name the **same** base type, requires the same array
+   dimension and a matching (suffix-equal) package qualifier; a differing base name, an
+   unqualified/unresolved spelling, or an unknown type stays compatible (conservative).
+   `ImpactAnalyzer.signatureMatches` and `DependencyGraph.typesMatch` now call it. Verified by the
+   reproduction test now reporting exactly `[Caller#runAlpha]` (and, mirrored, `[Caller#runBeta]`),
+   with no regression in the full suite.
+
+2. **The rule for "same actual Java type, different syntax" (Group 2).**
+   `MemberId.normalizeParameterType` / the parser's `canonicalParameterType` already reduce every
+   accepted spelling of one type to one string: an explicit single-type import
+   (`import com.alpha.Customer;` + `Customer`) and the fully qualified name (`com.alpha.Customer`)
+   agree; `java.lang.String` and `String` agree; generics are erased to the raw type
+   (`List<String>` ≡ `List<Integer>` ≡ `java.util.List` after import resolution); a varargs parameter
+   `T...` keeps its binary `T[]` form; array dimensions are preserved so `f(int)` and `f(int[])`
+   (two legal overloads) stay distinct; nested types and type variables are handled
+   (type variables are reduced to a single `UNKNOWN`-safe placeholder so they never *falsely*
+   unify two concrete types). Primitives remain distinct from their boxed references and from each
+   other.
+
+3. **Import / package resolution cases A–I (covered by the new tests).** Fully-qualified reference;
+   explicit single-type import; same-package (no import); `java.lang` (`String`); wildcard import
+   (`import com.alpha.*;` → `Customer`) resolved only when it is *unique*; a conflicting simple name
+   where the explicit single-type import **wins** (JLS 6.4.1); nested type via a qualified name;
+   a static import does not introduce a type name; and a genuinely ambiguous or unresolved
+   reference stays `UNKNOWN` and is matched conservatively (never hides a change).
+
+4. **Conservative fallback preserved (not weakened).** The coarse `possiblyCompatible` is unchanged
+   and still governs call-site argument inference (`DependencyGraphBuilder`) and any case where a
+   spelling is unqualified or unresolved, so the tool can still over-select (never under-select)
+   when it lacks package evidence. Only two DECLARED-type decision points were switched to the
+   package-aware check. The TASK 1/2 behaviours — class/hierarchy scoping at every hop, disjoint
+   direct/transitive labels, seed exclusion, `UNKNOWN` never dropped — are unchanged.
+
+**Files changed (production).** `graph/MemberId.java` (new `sameOrCompatibleType` plus the private
+helpers `baseType`/`arrayDimensions`/`qualifierOf`/`isQualifierSuffix`; `possiblyCompatible` Javadoc
+now points at the package-aware variant), `impact/ImpactAnalyzer.java` (`signatureMatches` uses it),
+`graph/DependencyGraph.java` (`typesMatch` uses it). No other production file changed for TASK 3; the
+parser/builder changes that feed canonical declared types were already in place from TASK 2.
+
+**Tests added (47, all new).** `graph/CanonicalParameterTypeTest` (20): primitive/boxed distinction,
+`java.lang` equivalence, single-type import vs fully-qualified equivalence, generics erasure, array
+dimensions preserved, varargs ≡ array, nested types, type variables, same-simple-name across packages
+kept distinct, unqualified/unresolved kept conservative. `graph/QualifiedOverloadIdentityTest` (8):
+the two `process(Customer)` overloads in different packages are distinct identities; import vs
+fully-qualified spellings of the same type are the same identity; the mirror cases. `parser/
+JavaParserAnalyzerTypeIdentityTest` (13): declaration-level extraction of canonical parameter types
+for the A–I resolution cases plus constructors, `equals`/`hashCode` and enhanced-for. `graph/
+QualifiedOverloadGraphTest` (3): the two same-simple-name overloads are two distinct graph nodes and
+each call site connects to the matching node (edges never conflated). `impact/
+QualifiedOverloadEndToEndTest` (3, the reproduction): a body-only change to one overload runs the
+full `ChangeImpactAnalyzer` pipeline and selects only that arm's chain (changed =
+{`CustomerService#process`}, direct = {`Caller#runAlpha`}, transitive = {`Facade#processAlpha`},
+selected test = `AlphaTest#testAlpha`, the beta arm never implicated), the mirrored beta case, and
+determinism across repeated runs.
+
+**Validation (Phase 8).** 8.1 focused suite
+`mvn -o test -Dtest=CanonicalParameterTypeTest,QualifiedOverloadIdentityTest,JavaParserAnalyzerTypeIdentityTest,QualifiedOverloadGraphTest,QualifiedOverloadEndToEndTest,MemberIdTest,MethodSignatureIdentityTest,PackageAwareTypeResolutionTest,DependencyGraphOverloadTypeTest,ImpactAnalyzerOverloadTypeTest,PackageOverloadImpactValidationTest,TypeIndexTest,MemberChangeDetectorTest`
+= **88 run, 0 failures, BUILD SUCCESS** (`docs/verification/2026-11-29-task3-focused-tests.log`).
+8.2 full `mvn -o test` = **515 run, 0 failures, 0 errors, 0 skipped, BUILD SUCCESS**
+(`docs/verification/2026-11-29-task3-full-test.log`). 8.3 `mvn -o clean package` = **515 run, 0
+failures, 0 errors, 0 skipped, BUILD SUCCESS**, shaded JAR rebuilt
+(`docs/verification/2026-11-29-task3-package.log`). 8.4 repeatability: the end-to-end tests were run
+twice with **identical** results (`docs/verification/2026-11-29-task3-end-to-end.log`). 8.5 no
+regression: the full suite grew only by the 47 new tests (468 + 47 = 515) and every previously
+passing test still passes.
+
+**Remaining limitations.** A genuinely ambiguous or unresolved parameter type (two same-simple-name
+declared types with no import selecting one, or an external type) stays `UNKNOWN` and is matched
+conservatively, so it can still over-select — a measured, deliberate trade-off (never hides a
+change). Transitive hops (depth ≥ 2) still narrow by class/hierarchy, not by argument type, because a
+transitive caller's overload is unknown. Wildcard imports are honoured only when the simple name is
+unique in that package. Field/data-dependency edges remain out of scope (as in TASK 1/2), and a
+type-variable parameter is normalised to an `UNKNOWN`-safe placeholder, so two methods that differ
+only in the bound of a type variable are not separated.
+
+Previous (2026-11-29, branch feature/complete-live-demo): **TASK 2 — signature-aware method identity,
 overload collisions and package-level type resolution** — VERIFIED. TASK 1 fixed *edge* targeting by
 declaring class and hierarchy; two collision-prone name-only identities remained, and TASK 2 replaces
 both with package/signature-aware ones used as the graph's real primary key (not a display-only change).

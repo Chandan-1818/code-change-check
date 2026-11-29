@@ -210,7 +210,10 @@ public class ImpactAnalyzer {
             return false;
         }
         for (int i = 0; i < nodeTypes.size(); i++) {
-            if (!MemberId.possiblyCompatible(memberTypes.get(i), nodeTypes.get(i))) {
+            // Both sides are DECLARED canonical types here, so the package-aware
+            // check is used: two same-simple-name reference types from different
+            // packages are NOT compatible (TASK 3).
+            if (!MemberId.sameOrCompatibleType(memberTypes.get(i), nodeTypes.get(i))) {
                 return false;
             }
         }

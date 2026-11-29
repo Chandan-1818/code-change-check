@@ -1,6 +1,7 @@
 package com.analysis.tool.graph;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
@@ -20,8 +21,9 @@ import java.util.Objects;
  * arity          - number of declared parameters, or {@link #UNKNOWN_ARITY}
  *                  (-1) when the arity must not be used to narrow matching.
  * kind           - METHOD or CONSTRUCTOR.
- * parameterTypes - declared parameter type names in order, normalised to their
- *                  simple form. Empty means "unknown - do not narrow by type".
+ * parameterTypes - declared parameter type names in order, canonicalised (see
+ *                  {@link #canonicalParameterType}). Empty means "unknown - do
+ *                  not narrow by type".
  *
  * Parameter-type information (M1): when the declared parameter types are known,
  * two overloads that share a name AND an arity but differ in parameter type
@@ -213,23 +215,86 @@ public class MemberId {
     }
 
     /**
-     * Normalises a declared parameter type for IDENTITY purposes (TASK 2).
+     * Normalises a declared parameter type for IDENTITY purposes (TASK 2/3),
+     * with no import context available.
      *
-     * <p>Like {@link #simpleTypeName} it erases generics and strips the package
-     * qualifier, so a fully-qualified and a simple reference to the same type
-     * agree ({@code java.lang.String} and {@code String} both give
-     * {@code String}). Unlike it, array and varargs decoration is PRESERVED
-     * (a varargs parameter is normalised to an array, its binary form), so
-     * {@code f(int)} and {@code f(int[])} - two legal overloads - stay distinct
-     * identities instead of collapsing.
+     * <p>Generics are erased (Java erases them in the binary signature) and
+     * array/varargs decoration is PRESERVED (a varargs parameter is normalised
+     * to its array/binary form, so {@code f(int)} and {@code f(int[])} - two
+     * legal overloads - stay distinct).
+     *
+     * <p>Unlike the pre-TASK-3 behaviour, the package qualifier is PRESERVED,
+     * because {@code com.alpha.Customer} and {@code com.beta.Customer} are two
+     * different Java types that must not share an identity (TASK 3 Phase 2.1).
+     * The only qualifier that is removed is a leading {@code java.lang.}, so a
+     * fully-qualified reference to a {@code java.lang} type agrees with its
+     * simple spelling ({@code java.lang.String} and {@code String} both give
+     * {@code String}, TASK 3 Phase 2.3).
      *
      * <p>Used only where the parameter types form part of a member's identity
      * (graph nodes and change detection). The coarser {@link #simpleTypeName}
      * is kept for the conservative compatibility check
-     * ({@link #possiblyCompatible}), which deliberately ignores array-ness so it
-     * can only ever over-select.
+     * ({@link #possiblyCompatible}), which deliberately ignores package and
+     * array-ness so it can only ever over-select.
+     *
+     * @see #canonicalParameterType(String, Collection) for the import-aware form.
      */
     public static String normalizeParameterType(String typeName) {
+        return canonicalParameterType(typeName, Collections.<String>emptyList(),
+                Collections.<String>emptyList());
+    }
+
+    /**
+     * Import-aware form of {@link #canonicalParameterType(String, Collection)}
+     * with no type-variable context; a name is resolved against the file's
+     * single-type imports only. See the three-argument form for the full rules.
+     */
+    public static String canonicalParameterType(String typeName, Collection<String> singleImports) {
+        return canonicalParameterType(typeName, singleImports, Collections.<String>emptyList());
+    }
+
+    /**
+     * Canonicalises a declared parameter type for IDENTITY, resolving a simple
+     * type reference against the referencing file's single-type imports.
+     *
+     * <p>Rules (TASK 3 Phases 2 and 3):
+     * <ol>
+     *   <li>generics are erased and every array/varargs layer is appended as
+     *       {@code []} (in order), so {@code Customer[]} and {@code Customer
+     *       [][]} keep their dimensions and {@code Customer...} equals
+     *       {@code Customer[]};</li>
+     *   <li>a fully-qualified reference keeps its package qualifier
+     *       ({@code com.alpha.Customer} stays {@code com.alpha.Customer}), so
+     *       two types that share a simple name in different packages stay
+     *       distinct;</li>
+     *   <li>a leading {@code java.lang.} is removed, so
+     *       {@code java.lang.String} and {@code String} agree;</li>
+     *   <li>a simple name that matches a single-type import is replaced by the
+     *       imported fully-qualified name, so
+     *       {@code import com.alpha.Customer;} makes {@code process(Customer)}
+     *       and {@code process(com.alpha.Customer)} the same canonical type;</li>
+     *   <li>a nested/qualified reference whose OUTERMOST segment resolves to an
+     *       import resolves through it ({@code import com.alpha.Outer;} makes
+     *       {@code Outer.Inner} become {@code com.alpha.Outer.Inner});</li>
+     *   <li>anything else is kept as written and is treated as an unresolved
+     *       reference (see the class-level limitation notes); a wildcard import
+     *       is NOT resolved, because without the revision-wide type index a
+     *       simple name cannot be attributed to one wildcard package
+     *       unambiguously (TASK 3 Phase 3 Case E - "do not pick arbitrarily");</li>
+     *   <li>a declared type variable ({@code <T> void process(T value)}) is kept
+     *       as written: a type variable shadows any import of the same simple
+     *       name, so it is never resolved to a class ({@code T} is not
+     *       {@code com.alpha.T}). This is the documented conservative approach
+     *       (TASK 3 Phase 2.3) - full type-variable substitution is not
+     *       attempted, but no incorrect confident match is produced either.</li>
+     * </ol>
+     *
+     * @param typeVariables the enclosing method's and class's type-parameter
+     *                      names (may be null/empty); used only to avoid
+     *                      resolving a type variable as a class.
+     */
+    public static String canonicalParameterType(String typeName, Collection<String> singleImports,
+                                                Collection<String> typeVariables) {
         if (typeName == null) {
             return "";
         }
@@ -252,11 +317,62 @@ public class MemberId {
         if (angle >= 0) {
             t = t.substring(0, angle).trim();
         }
-        int dot = t.lastIndexOf('.');
-        if (dot >= 0) {
-            t = t.substring(dot + 1);
+        return resolveParameterTypeReference(t, singleImports, typeVariables) + arraySuffix;
+    }
+
+    /**
+     * Resolves the (decoration-less, generics-erased) base of a parameter type
+     * to its canonical spelling, using the referencing file's single-type
+     * imports. Never returns an empty string for a non-empty input: an
+     * unresolved reference is preserved as written.
+     */
+    private static String resolveParameterTypeReference(
+            String reference, Collection<String> singleImports, Collection<String> typeVariables) {
+        if (reference.isEmpty()) {
+            return reference;
         }
-        return t.trim() + arraySuffix;
+        // A declared type variable shadows any class/import of the same simple
+        // name, so it is kept as written and never resolved to a package type.
+        if (typeVariables != null && typeVariables.contains(reference)) {
+            return reference;
+        }
+        int dot = reference.indexOf('.');
+        if (dot < 0) {
+            // A bare simple name: a single-type import wins (explicit import, or
+            // an imported nested type), otherwise the name stays unresolved. The
+            // leading "java.lang." is stripped so an (unusual) explicit
+            // "import java.lang.String;" agrees with the implicit spelling.
+            return stripJavaLangPrefix(resolveSimpleTypeName(reference, singleImports));
+        }
+        // A dotted reference is either fully qualified or nested. Resolve the
+        // outermost segment: when it names an import, the whole reference
+        // resolves through it (nested type); otherwise the reference is kept
+        // as written, minus a leading "java.lang.".
+        String first = reference.substring(0, dot);
+        String rest = reference.substring(dot);
+        String resolvedFirst = resolveSimpleTypeName(first, singleImports);
+        if (!resolvedFirst.equals(first)) {
+            return stripJavaLangPrefix(resolvedFirst + rest);
+        }
+        return stripJavaLangPrefix(reference);
+    }
+
+    /** The fully-qualified import whose simple name equals {@code simpleName}, or the name itself. */
+    private static String resolveSimpleTypeName(String simpleName, Collection<String> singleImports) {
+        if (singleImports != null) {
+            for (String imported : singleImports) {
+                if (simpleTypeName(imported).equals(simpleName)) {
+                    return imported;
+                }
+            }
+        }
+        return simpleName;
+    }
+
+    /** Removes a leading {@code java.lang.}, so a java.lang type agrees with its simple spelling. */
+    private static String stripJavaLangPrefix(String qualified) {
+        String prefix = "java.lang.";
+        return qualified.startsWith(prefix) ? qualified.substring(prefix.length()) : qualified;
     }
 
     /** Sentinel used for a call-site argument whose type could not be inferred. */
@@ -282,6 +398,13 @@ public class MemberId {
      * True when an argument whose (simple) type is {@code actual} could be used
      * for a parameter declared as {@code declared}. Unknown/empty values are
      * compatible with anything (conservative).
+     *
+     * <p>This is the coarse check: it deliberately ignores the package qualifier
+     * and array-ness, so it can only ever over-select. It is the right check for
+     * narrowing a call site whose argument type was inferred approximately. For
+     * comparing two DECLARED (canonical) type spellings, use
+     * {@link #sameOrCompatibleType}, which additionally separates two reference
+     * types that share a simple name but live in different packages.
      */
     public static boolean possiblyCompatible(String declared, String actual) {
         if (declared == null || actual == null
@@ -295,5 +418,107 @@ public class MemberId {
             return true;
         }
         return d.equals(a);
+    }
+
+    /**
+     * Package-aware refinement of {@link #possiblyCompatible} for two operands
+     * that are canonical type spellings (a declared parameter type, or an
+     * inferred call-site argument type).
+     *
+     * <p>The coarse result is kept EXCEPT when the two spellings provably denote
+     * different Java types:
+     * <ul>
+     *   <li>the same erased base simple name but a different number of array
+     *       dimensions ({@code Customer} and {@code Customer[]} are different
+     *       signatures - TASK 3 Phase 2.3);</li>
+     *   <li>the same base simple name and array shape but two conflicting
+     *       fully-qualified package/outer qualifiers
+     *       ({@code com.alpha.Customer} and {@code com.beta.Customer} are
+     *       different types - TASK 3 Phase 2.1). This is what separates two
+     *       reference types that share a simple name, which the coarse category
+     *       check intentionally cannot.</li>
+     * </ul>
+     *
+     * <p>A bare (unqualified) spelling is never treated as conflicting, so an
+     * unresolved reference stays compatible and recall is never reduced
+     * (TASK 3 Phase 3 Case I). The qualifier comparison is segment-suffix aware,
+     * so a partially-qualified spelling ({@code alpha.Customer}) that could
+     * expand to the other ({@code com.alpha.Customer}) is still compatible.
+     */
+    public static boolean sameOrCompatibleType(String declared, String actual) {
+        if (!possiblyCompatible(declared, actual)) {
+            return false;
+        }
+        if (declared == null || actual == null
+                || declared.isEmpty() || actual.isEmpty()
+                || UNKNOWN_TYPE.equals(declared) || UNKNOWN_TYPE.equals(actual)) {
+            return true;
+        }
+        String simpleDeclared = simpleTypeName(declared);
+        String simpleActual = simpleTypeName(actual);
+        if (!simpleDeclared.equals(simpleActual)) {
+            // Different type names: the coarse category check already decided.
+            return true;
+        }
+        if (arrayDimensions(declared) != arrayDimensions(actual)) {
+            // Same type name but a different array dimension: a different signature.
+            return false;
+        }
+        String qualifierDeclared = qualifierOf(baseType(declared));
+        String qualifierActual = qualifierOf(baseType(actual));
+        if (qualifierDeclared.isEmpty() || qualifierActual.isEmpty()) {
+            // At least one spelling is unqualified/unresolved: stay conservative.
+            return true;
+        }
+        return isQualifierSuffix(qualifierDeclared, qualifierActual)
+                || isQualifierSuffix(qualifierActual, qualifierDeclared);
+    }
+
+    /** The spelling with every trailing array/varargs decoration removed. */
+    private static String baseType(String typeName) {
+        String t = typeName.trim();
+        boolean stripped = true;
+        while (stripped) {
+            stripped = false;
+            if (t.endsWith("[]")) {
+                t = t.substring(0, t.length() - 2).trim();
+                stripped = true;
+            } else if (t.endsWith("...")) {
+                t = t.substring(0, t.length() - 3).trim();
+                stripped = true;
+            }
+        }
+        return t;
+    }
+
+    /** The number of array dimensions in a canonical type spelling. */
+    private static int arrayDimensions(String typeName) {
+        int dimensions = 0;
+        String t = typeName.trim();
+        boolean stripped = true;
+        while (stripped) {
+            stripped = false;
+            if (t.endsWith("[]")) {
+                t = t.substring(0, t.length() - 2).trim();
+                dimensions++;
+                stripped = true;
+            } else if (t.endsWith("...")) {
+                t = t.substring(0, t.length() - 3).trim();
+                dimensions++;
+                stripped = true;
+            }
+        }
+        return dimensions;
+    }
+
+    /** Everything before the last segment of a type spelling, or "" when it is bare. */
+    private static String qualifierOf(String base) {
+        int dot = base.lastIndexOf('.');
+        return dot < 0 ? "" : base.substring(0, dot);
+    }
+
+    /** True when {@code candidate} is a whole-segment suffix of {@code qualifier}. */
+    private static boolean isQualifierSuffix(String qualifier, String candidate) {
+        return qualifier.equals(candidate) || qualifier.endsWith("." + candidate);
     }
 }

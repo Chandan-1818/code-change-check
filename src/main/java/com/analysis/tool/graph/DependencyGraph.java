@@ -449,7 +449,10 @@ public class DependencyGraph {
             sawComparable = true;
             boolean allCompatible = true;
             for (int i = 0; i < declared.size(); i++) {
-                if (!MemberId.possiblyCompatible(declared.get(i), argTypes.get(i))) {
+                // Both operands are canonical spellings, so the package-aware
+                // check is used: an argument whose type resolves to the same
+                // simple name in a DIFFERENT package does not match (TASK 3).
+                if (!MemberId.sameOrCompatibleType(declared.get(i), argTypes.get(i))) {
                     allCompatible = false;
                     break;
                 }

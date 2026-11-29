@@ -1,6 +1,7 @@
 package com.analysis.tool.parser;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 
 import com.analysis.tool.graph.MemberId;
@@ -8,12 +9,16 @@ import com.github.javaparser.ParseProblemException;
 import com.github.javaparser.ParserConfiguration.LanguageLevel;
 import com.github.javaparser.StaticJavaParser;
 import com.github.javaparser.ast.CompilationUnit;
+import com.github.javaparser.ast.ImportDeclaration;
 import com.github.javaparser.ast.Node;
+import com.github.javaparser.ast.body.CallableDeclaration;
+import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
 import com.github.javaparser.ast.body.ConstructorDeclaration;
 import com.github.javaparser.ast.body.MethodDeclaration;
 import com.github.javaparser.ast.body.Parameter;
 import com.github.javaparser.ast.body.TypeDeclaration;
 import com.github.javaparser.ast.comments.Comment;
+import com.github.javaparser.ast.type.TypeParameter;
 
 /**
  * Parses Java source and extracts method declarations.
@@ -59,6 +64,7 @@ public class JavaParserAnalyzer {
         List<MethodInfo> methods = new ArrayList<>();
         CompilationUnit unit = parseWithoutComments(javaSourceCode);
         String packageName = packageNameOf(unit);
+        List<String> singleImports = singleTypeImports(unit);
         for (MethodDeclaration declaration : unit.findAll(MethodDeclaration.class)) {
             String bodyText = declaration.getBody().map(Object::toString).orElse("");
             String header = declaration.getAnnotations().toString()
@@ -71,7 +77,8 @@ public class JavaParserAnalyzer {
                     header,
                     declaration.getParameters().size(),
                     hasVarargs(declaration.getParameters()),
-                    parameterTypeNames(declaration.getParameters())));
+                    parameterTypeNames(declaration.getParameters(), singleImports,
+                            typeVariables(declaration))));
         }
         return methods;
     }
@@ -85,6 +92,7 @@ public class JavaParserAnalyzer {
         List<MethodInfo> constructors = new ArrayList<>();
         CompilationUnit unit = parseWithoutComments(javaSourceCode);
         String packageName = packageNameOf(unit);
+        List<String> singleImports = singleTypeImports(unit);
         for (ConstructorDeclaration declaration : unit.findAll(ConstructorDeclaration.class)) {
             String bodyText = declaration.getBody().toString();
             String header = declaration.getAnnotations().toString()
@@ -98,7 +106,8 @@ public class JavaParserAnalyzer {
                     header,
                     declaration.getParameters().size(),
                     hasVarargs(declaration.getParameters()),
-                    parameterTypeNames(declaration.getParameters())));
+                    parameterTypeNames(declaration.getParameters(), singleImports,
+                            typeVariables(declaration))));
         }
         return constructors;
     }
@@ -112,17 +121,79 @@ public class JavaParserAnalyzer {
     }
 
     /**
-     * The declared parameter type names in order, normalised to their simple
-     * form while KEEPING array/varargs decoration (TASK 2), so {@code f(int)}
-     * and {@code f(int[])} are distinct identities. Used for overload identity
-     * and conservative type matching.
+     * The single-type imports of a compilation unit (TASK 3 Phase 3 Case B).
+     * Only non-static, non-asterisk imports introduce a type into the simple-name
+     * namespace; a static import (Case H) imports members, and a wildcard import
+     * (Case E) cannot be attributed to one type unambiguously, so neither takes
+     * part in parameter-type canonicalisation.
      */
-    private static List<String> parameterTypeNames(List<Parameter> parameters) {
+    private static List<String> singleTypeImports(CompilationUnit unit) {
+        List<String> imports = new ArrayList<>();
+        for (ImportDeclaration importDeclaration : unit.getImports()) {
+            if (!importDeclaration.isAsterisk() && !importDeclaration.isStatic()) {
+                imports.add(importDeclaration.getNameAsString());
+            }
+        }
+        return imports;
+    }
+
+    /**
+     * The declared parameter type names in order, canonicalised for IDENTITY
+     * (TASK 2/3). Generics are erased and array/varargs decoration preserved
+     * ({@code f(int)} and {@code f(int[])} stay distinct) while the package
+     * qualifier is preserved ({@code com.alpha.Customer} and
+     * {@code com.beta.Customer} stay distinct). A simple name is resolved
+     * against the file's single-type imports, so {@code process(Customer)} with
+     * {@code import com.alpha.Customer;} agrees with
+     * {@code process(com.alpha.Customer)}. A varargs parameter is normalised to
+     * its array form, so {@code f(int...)} and {@code f(int[])} - which Java
+     * treats as the same signature - are the same identity.
+     */
+    private static List<String> parameterTypeNames(
+            List<Parameter> parameters, Collection<String> singleImports,
+            Collection<String> typeVariables) {
         List<String> types = new ArrayList<>();
         for (Parameter parameter : parameters) {
-            types.add(MemberId.normalizeParameterType(parameter.getTypeAsString()));
+            types.add(MemberId.canonicalParameterType(
+                    parameterTypeText(parameter), singleImports, typeVariables));
         }
         return types;
+    }
+
+    /**
+     * The type-parameter names in scope for a method/constructor: its own
+     * generics and those of the enclosing class (TASK 3 Phase 2.3). Used only so
+     * a type variable {@code T} is never mistaken for an imported class of the
+     * same simple name.
+     */
+    private static Collection<String> typeVariables(Node declaration) {
+        List<String> names = new ArrayList<>();
+        if (declaration instanceof CallableDeclaration) {
+            for (TypeParameter typeParameter
+                    : ((CallableDeclaration<?>) declaration).getTypeParameters()) {
+                names.add(typeParameter.getNameAsString());
+            }
+        }
+        declaration.findAncestor(ClassOrInterfaceDeclaration.class).ifPresent(enclosing -> {
+            for (TypeParameter typeParameter : enclosing.getTypeParameters()) {
+                names.add(typeParameter.getNameAsString());
+            }
+        });
+        return names;
+    }
+
+    /**
+     * The parameter type exactly as written, with the varargs marker appended
+     * when JavaParser reports a varargs parameter (its {@code getTypeAsString()}
+     * returns the element type only), so {@code canonicalParameterType} can
+     * fold {@code int...} and {@code int[]} onto the same identity.
+     */
+    private static String parameterTypeText(Parameter parameter) {
+        String text = parameter.getTypeAsString();
+        if (parameter.isVarArgs() && !text.endsWith("...")) {
+            text = text + "...";
+        }
+        return text;
     }
 
     private static String enclosingTypeName(Node node, String fallback) {

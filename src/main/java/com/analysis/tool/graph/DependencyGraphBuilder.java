@@ -1,6 +1,7 @@
 package com.analysis.tool.graph;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -13,6 +14,7 @@ import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.ImportDeclaration;
 import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.NodeList;
+import com.github.javaparser.ast.body.CallableDeclaration;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
 import com.github.javaparser.ast.body.ConstructorDeclaration;
 import com.github.javaparser.ast.body.MethodDeclaration;
@@ -30,6 +32,7 @@ import com.github.javaparser.ast.expr.ThisExpr;
 import com.github.javaparser.ast.expr.UnaryExpr;
 import com.github.javaparser.ast.stmt.ExplicitConstructorInvocationStmt;
 import com.github.javaparser.ast.type.ClassOrInterfaceType;
+import com.github.javaparser.ast.type.TypeParameter;
 
 /**
  * Builds a DependencyGraph by parsing Java source code and recording, for each
@@ -119,7 +122,8 @@ public class DependencyGraphBuilder {
                     // parameter types, so an overloaded method is a distinct node.
                     MethodNode callerNode = new MethodNode(className, imports.packageName,
                             method.getNameAsString(),
-                            parameterTypeNames(method.getParameters()));
+                            parameterTypeNames(method.getParameters(), imports.singleTypeImports,
+                                    typeVariables(method)));
                     addCallEdges(graph, callerNode, className, method, typeIndex, imports);
                 }
 
@@ -129,7 +133,8 @@ public class DependencyGraphBuilder {
                 for (ConstructorDeclaration constructor : constructors) {
                     MethodNode callerNode = new MethodNode(className, imports.packageName,
                             MemberId.CONSTRUCTOR_NAME,
-                            parameterTypeNames(constructor.getParameters()));
+                            parameterTypeNames(constructor.getParameters(), imports.singleTypeImports,
+                                    typeVariables(constructor)));
                     addCallEdges(graph, callerNode, className, constructor, typeIndex, imports);
                 }
             }
@@ -155,7 +160,7 @@ public class DependencyGraphBuilder {
         for (MethodCallExpr call : declaration.findAll(MethodCallExpr.class)) {
             CalleeResolution callee = resolveMethodCallee(
                     call, enclosingClassName, declaration, typeIndex, imports);
-            List<String> argumentTypes = inferArgumentTypes(call.getArguments());
+            List<String> argumentTypes = inferArgumentTypes(call.getArguments(), imports.singleTypeImports);
             // TASK 2: the callee node carries the resolved package and the inferred
             // argument types, so an overload with a distinct signature is a
             // distinct node and two call sites never overwrite one another.
@@ -167,7 +172,7 @@ public class DependencyGraphBuilder {
 
         for (ObjectCreationExpr creation : declaration.findAll(ObjectCreationExpr.class)) {
             String typeName = qualifiedTypeName(creation.getType());
-            List<String> argumentTypes = inferArgumentTypes(creation.getArguments());
+            List<String> argumentTypes = inferArgumentTypes(creation.getArguments(), imports.singleTypeImports);
             CalleeResolution callee = resolutionOf(typeName, typeIndex, imports);
             graph.addEdge(callerNode,
                     new MethodNode(callee.className, callee.packageName,
@@ -181,7 +186,7 @@ public class DependencyGraphBuilder {
                     ? new CalleeResolution(enclosingClassName, imports.packageName,
                             Resolution.RESOLVED)
                     : resolveSuperConstructor(enclosingClassName, typeIndex, imports);
-            List<String> argumentTypes = inferArgumentTypes(invocation.getArguments());
+            List<String> argumentTypes = inferArgumentTypes(invocation.getArguments(), imports.singleTypeImports);
             graph.addEdge(callerNode,
                     new MethodNode(callee.className, callee.packageName,
                             MemberId.CONSTRUCTOR_NAME, argumentTypes),
@@ -189,13 +194,46 @@ public class DependencyGraphBuilder {
         }
     }
 
-    /** The declared parameter types of a member, normalised to their simple form. */
-    private static List<String> parameterTypeNames(NodeList<Parameter> parameters) {
+    /**
+     * The declared parameter types of a member, canonicalised for IDENTITY with
+     * the declaring file's single-type imports (TASK 3). A varargs parameter is
+     * normalised to its array form, so {@code f(int...)} and {@code f(int[])}
+     * share one identity (Java treats them as the same signature).
+     */
+    private static List<String> parameterTypeNames(
+            NodeList<Parameter> parameters, Collection<String> singleTypeImports,
+            Collection<String> typeVariables) {
         List<String> types = new ArrayList<>();
         for (Parameter parameter : parameters) {
-            types.add(MemberId.normalizeParameterType(parameter.getTypeAsString()));
+            String text = parameter.getTypeAsString();
+            if (parameter.isVarArgs() && !text.endsWith("...")) {
+                text = text + "...";
+            }
+            types.add(MemberId.canonicalParameterType(text, singleTypeImports, typeVariables));
         }
         return types;
+    }
+
+    /**
+     * The type-parameter names in scope for a method/constructor: its own
+     * generics and those of the enclosing class (TASK 3 Phase 2.3). Used only so
+     * a type variable {@code T} is never mistaken for an imported class of the
+     * same simple name.
+     */
+    private static Collection<String> typeVariables(Node declaration) {
+        List<String> names = new ArrayList<>();
+        if (declaration instanceof CallableDeclaration) {
+            for (TypeParameter typeParameter
+                    : ((CallableDeclaration<?>) declaration).getTypeParameters()) {
+                names.add(typeParameter.getNameAsString());
+            }
+        }
+        declaration.findAncestor(ClassOrInterfaceDeclaration.class).ifPresent(enclosing -> {
+            for (TypeParameter typeParameter : enclosing.getTypeParameters()) {
+                names.add(typeParameter.getNameAsString());
+            }
+        });
+        return names;
     }
 
     /**
@@ -414,15 +452,17 @@ public class DependencyGraphBuilder {
      * {@link MemberId#possiblyCompatible} always treats as compatible, so an
      * incomplete inference can only over-select, never hide a change.
      */
-    private static List<String> inferArgumentTypes(NodeList<Expression> arguments) {
+    private static List<String> inferArgumentTypes(
+            NodeList<Expression> arguments, Collection<String> singleTypeImports) {
         List<String> types = new ArrayList<>();
         for (Expression argument : arguments) {
-            types.add(inferArgumentType(argument));
+            types.add(inferArgumentType(argument, singleTypeImports));
         }
         return types;
     }
 
-    private static String inferArgumentType(Expression expression) {
+    private static String inferArgumentType(
+            Expression expression, Collection<String> singleTypeImports) {
         Expression expr = expression;
         while (expr instanceof EnclosedExpr) {
             expr = ((EnclosedExpr) expr).getInner();
@@ -446,14 +486,15 @@ public class DependencyGraphBuilder {
             return "boolean";
         }
         if (expr.isObjectCreationExpr()) {
-            return MemberId.normalizeParameterType(
-                    qualifiedTypeName(((ObjectCreationExpr) expr).getType()));
+            return MemberId.canonicalParameterType(
+                    qualifiedTypeName(((ObjectCreationExpr) expr).getType()), singleTypeImports);
         }
         if (expr.isCastExpr()) {
-            return MemberId.normalizeParameterType(((CastExpr) expr).getType().asString());
+            return MemberId.canonicalParameterType(
+                    ((CastExpr) expr).getType().asString(), singleTypeImports);
         }
         if (expr.isUnaryExpr()) {
-            return inferArgumentType(((UnaryExpr) expr).getExpression());
+            return inferArgumentType(((UnaryExpr) expr).getExpression(), singleTypeImports);
         }
         // null (compatible with any reference type) and any expression whose
         // type cannot be read syntactically stay unknown (conservative).
@@ -479,12 +520,20 @@ public class DependencyGraphBuilder {
         private final String packageName;
         private final Set<String> singleImports;
         private final Set<String> wildcardImports;
+        /**
+         * TASK 3: the single-type imports (non-static, non-asterisk) used to
+         * canonicalise a parameter type. A static import introduces members, not
+         * a type simple name, and a wildcard import cannot name one type
+         * unambiguously, so neither takes part.
+         */
+        private final Set<String> singleTypeImports;
 
         private ImportContext(String packageName, Set<String> singleImports,
-                             Set<String> wildcardImports) {
+                             Set<String> wildcardImports, Set<String> singleTypeImports) {
             this.packageName = packageName;
             this.singleImports = singleImports;
             this.wildcardImports = wildcardImports;
+            this.singleTypeImports = singleTypeImports;
         }
 
         private static ImportContext of(CompilationUnit unit) {
@@ -493,14 +542,18 @@ public class DependencyGraphBuilder {
                     .orElse("");
             Set<String> singleImports = new LinkedHashSet<>();
             Set<String> wildcardImports = new LinkedHashSet<>();
+            Set<String> singleTypeImports = new LinkedHashSet<>();
             for (ImportDeclaration importDeclaration : unit.getImports()) {
                 if (importDeclaration.isAsterisk()) {
                     wildcardImports.add(importDeclaration.getNameAsString());
                 } else {
                     singleImports.add(importDeclaration.getNameAsString());
+                    if (!importDeclaration.isStatic()) {
+                        singleTypeImports.add(importDeclaration.getNameAsString());
+                    }
                 }
             }
-            return new ImportContext(packageName, singleImports, wildcardImports);
+            return new ImportContext(packageName, singleImports, wildcardImports, singleTypeImports);
         }
     }
 }
