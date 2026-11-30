@@ -1,6 +1,111 @@
 # Implementation status (evidence-based)
 
-Latest (2026-11-29, branch feature/complete-live-demo): **TASK 3 — fully qualified type identity,
+Latest (2026-11-30, branch feature/complete-live-demo): **TASK 4 — transitive impact identity,
+call-site resolution, field-dependency edges and end-to-end validation** — VERIFIED. TASK 1–3 made
+identity *signature-aware* and *package-aware* at the FIRST hop leaving a change. TASK 4 closes four
+remaining correctness gaps without changing the architecture and without weakening the conservative
+(over-select, never under-select) stance.
+
+1. **Overload identity was lost beyond the first hop (root cause).** `ImpactAnalyzer.callersOf` used
+   `arity = depth == 1 ? seedArities.get(current) : null` and `declaredTypes = depth == 1 ?
+   seedParameterTypes.get(current) : null`, so from the second hop onward a node was matched by
+   class + name only. A change to `A.a()` reached `B.m(A,int)` and then implicated the callers of the
+   *unrelated* overload `B.m(A,String)` (same class, same name, same arity). Fix: beyond the first
+   hop the current node **is** a known declaration, so its own declared parameter types
+   (`current.getParameterTypes()`) are used to keep overloads apart, and arity is used as a filter
+   only when the member cannot be varargs. Verified by
+   `impact/TransitiveOverloadIsolationTest#overloadIdentityIsPreservedBeyondTheFirstHop` (the second
+   hop selects `t1`, not `t2`).
+
+2. **Varargs arity was an unsound narrowing filter (root cause).** A varargs parameter is
+   canonically `T[]`, so a changed `f(int...)` has declared arity 1, but a call site may pass any
+   number of arguments (`f(1,2,3)`). The seed-hop arity narrowing therefore wrongly excluded
+   multi-argument call sites of a changed varargs method. Fix: the new
+   `ImpactAnalyzer.lastParameterIsArrayLike` drops arity narrowing whenever the trailing declared
+   parameter is an array/varargs — at the seed hop and beyond — while the type filter still applies.
+   Verified by
+   `impact/OverloadRegressionEndToEndTest#changingAVarargsMethodStillSelectsAMultiArgumentCaller`.
+
+3. **Constructor overloads were matched by arity alone (root cause).** `A(int)` and `A(String)`
+   share arity 1, so a change to one constructor selected the callers of both. Fix: a package-aware
+   `DependencyGraph.getConstructorCallersByTypes(className, packageName, arity, declaredParameterTypes)`
+   (the old 3-arg form now delegates to it with a `null` package), used by `ImpactAnalyzer` whenever
+   the changed constructor's declared types are known. This separates same-arity overloads **and**
+   same-simple-name constructors in different packages in one lookup. Verified by
+   `impact/CallSiteResolutionImpactTest#constructorOverloadsAreKeptApart`.
+
+4. **A field change could not reach code that only USES the field (new capability).** The call graph
+   alone cannot bridge "field changed" → "member that reads/writes it but calls no method of the
+   declaring class". TASK 4 adds a deliberately **shallow, syntactic** (NOT data-flow) field
+   dependency: `DependencyGraph.addFieldAccess`/`getFieldAccessors` (keyed `SimpleClassName#field`,
+   matching the tool's conservative simple-name stance); `DependencyGraphBuilder.addFieldAccesses`
+   (records `f`, `this.f`, `super.f`, `Type.f`, and a resolvable `x.f` for a local/parameter/field
+   receiver; a nested/array/chained receiver is skipped); `TypeIndex.declaringTypeOfField`
+   (attributes an inherited read to the declaring superclass);
+   `NonMethodChangeDetector.changedFields` (changed/removed fields only — a pure field addition is
+   NOT reported, since it cannot alter existing behaviour); and seeding in `ChangeImpactAnalyzer`
+   (the readers/writers of a changed field are added to the conservative superset, never used to
+   narrow). A spurious key can never match a real changed field, so these edges can only
+   over-select. Verified by `impact/FieldChangeImpactTest` (graph-level attribution, inherited-field
+   attribution to the superclass, and an end-to-end field change selecting the reader's test).
+
+**Call-site resolution (Step 2B).** `impact/CallSiteResolutionImpactTest` (12) exercises every
+required form at the graph+impact level: direct, overloaded, same-name-across-packages (kept apart by
+package), chained, constructor overloads, static calls, imported vs fully-qualified types, generic
+types (erased), arrays/varargs, inheritance dispatch (change to `Sub.m` reaches a caller dispatching
+through a `Base` reference), interface dispatch, and an ambiguous/unresolved receiver kept
+conservatively (the caller is never hidden).
+
+**Regression test selection (Step 2D).** Existing coverage (prior tasks) already verifies changed →
+direct → transitive → tests, overload/package isolation, static/constructor/inheritance/interface
+dispatch, deleted/added methods, added tests, no-test repositories, test-to-production mapping,
+confidence levels, determinism and false-positive/false-negative behaviour. TASK 4 adds the
+transitive-overload isolation and varargs/field cases above; no previously-passing test was modified,
+weakened or skipped.
+
+**Local JUnit generation (Step 3).** The generator is **template/rule-based, NOT AI**, and runs fully
+locally (JavaParser + JDK compiler + a separate JVM for oracle capture; no external API, no cloud).
+Its behaviour was re-audited: a source class with no existing tests is discovered and given a first
+suite (`experiment/NoExistingTestsProofTest`); generated tests are stored separately under
+`generated-tests/<project>/<revision>/` (`testgen/GeneratedTestWriter*Test`, which refuses to
+overwrite); the emitted JUnit 5 suite compiles and executes locally
+(`experiment/GeneratedSuiteRunnerIntegrationTest`); source changes drive add/modify/change/retire
+classification (`testgen/IncrementalGeneratorTest`); manually written tests are never touched; an
+un-capturable oracle and unsupported constructs are reported/skipped honestly rather than fabricated;
+and generation is reproducible (seed 42). No critical defect was found; see the limitations below.
+
+**Files changed (production, 6).** `graph/DependencyGraph.java`,
+`graph/DependencyGraphBuilder.java`, `graph/TypeIndex.java`,
+`impact/ChangeImpactAnalyzer.java`, `impact/ImpactAnalyzer.java`,
+`impact/NonMethodChangeDetector.java`.
+
+**Tests added (18, all new).** `impact/CallSiteResolutionImpactTest` (12),
+`impact/FieldChangeImpactTest` (3), `impact/TransitiveOverloadIsolationTest` (1),
+`impact/OverloadRegressionEndToEndTest` (2, the Step-4 controlled-repository regression).
+
+**Validation (STEP 5).** 5.1 focused batch
+`mvn -o test -Dtest=CallSiteResolutionImpactTest,OverloadRegressionEndToEndTest,TransitiveOverloadIsolationTest,FieldChangeImpactTest,ControlledProjectImpactValidationTest,PackageOverloadImpactValidationTest,QualifiedOverloadEndToEndTest,DependencyImpactScenariosTest,ImpactAnalyzerOverloadTypeTest,ChangeImpactAnalyzerNonMethodChangeTest,NonMethodChangeDetectorTest`
+= **68 run, 0 failures, BUILD SUCCESS** (`docs/verification/2026-11-30-task4-focused-tests.log`).
+5.2 full `mvn -o test` = **533 run, 0 failures, 0 errors, 0 skipped, BUILD SUCCESS**
+(`docs/verification/2026-11-30-task4-after-impactfix-full-test.log`). 5.3 `mvn -o clean package` =
+**533 run, 0 failures, 0 errors, 0 skipped, BUILD SUCCESS**, shaded JAR
+(`CODE-CHANGE-ANALYSIS-1.0-SNAPSHOT.jar`) rebuilt (`docs/verification/2026-11-30-task4-package.log`).
+5.4 deterministic end-to-end: `OverloadRegressionEndToEndTest` runs the full pipeline **twice** per
+case and asserts the selected tests, impacted methods and changed members are identical; the whole
+suite was also re-run with the same result. 5.5 `git diff --check` = clean (only LF→CRLF warnings).
+5.6 no regression: the suite grew only by the 18 new tests (515 + 18 = 533) and every previously
+passing test still passes.
+
+**Remaining limitations (TASK 4 scope).** Field analysis is syntactic, not data-flow: a field reached
+only through a nested/array/chained receiver, or through a getter the analysis cannot name, is not
+linked (the call graph may still bridge it). Field keys use the SIMPLE class name, so same-simple-name
+classes in different packages collapse into one key (over-select, never hide). Transitive hops still
+narrow by class/hierarchy plus the node's own declared types; argument-type inference at an
+unresolved call site remains coarse. Constructors/overloads resolved only when the declared types are
+available — an unresolved spelling stays conservative. This is **not** Java-compiler-level resolution,
+and external/arbitrary repositories are not claimed to be universally supported.
+
+Previous (2026-11-29, branch feature/complete-live-demo): **TASK 3 — fully qualified type identity,
 parameter normalisation and overload resolution** — VERIFIED. TASK 2 made identity *signature-aware*
 (class + package + name + declared parameter types) and resolved types by JLS order, but the
 comparison used to decide whether two DECLARED types are the same was still the coarse, package-blind

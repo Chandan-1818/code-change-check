@@ -695,6 +695,23 @@ public final class TypeIndex {
     }
 
     /**
+     * TASK 4: the simple name of the type in the hierarchy that DECLARES the
+     * given field, or null when the field is not found. Used to attribute a
+     * field access to the type whose declaration changed, so an inherited field
+     * read in a subclass is tied to the superclass that declares it (the
+     * subclass's own name would then never match the changed field key).
+     */
+    public String declaringTypeOfField(String simpleOrQualified, String fieldName) {
+        for (String type : selfAndSupertypes(simpleOrQualified)) {
+            TypeInfo info = findType(type);
+            if (info != null && info.getFieldTypes().containsKey(fieldName)) {
+                return MemberId.simpleTypeName(type);
+            }
+        }
+        return null;
+    }
+
+    /**
      * Every transitive subtype (subclasses and implementors), cycle-safe. The
      * type itself is not included.
      */

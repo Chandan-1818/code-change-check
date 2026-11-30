@@ -192,7 +192,100 @@ public class DependencyGraphBuilder {
                             MemberId.CONSTRUCTOR_NAME, argumentTypes),
                     invocation.getArguments().size(), argumentTypes, callee.state);
         }
+
+        addFieldAccesses(graph, callerNode, enclosingClassName, declaration, typeIndex);
     }
+
+    // ------------------------------------------------------------------
+    // TASK 4: field read/write dependencies
+    // ------------------------------------------------------------------
+
+    /**
+     * Records, for one member body, every field it reads or writes, so a change
+     * to that field can later reach this member even when the member calls no
+     * method of the field's declaring class (the gap the call graph alone
+     * cannot bridge). This is a deliberately shallow, syntactic analysis - not
+     * data flow: an access is attributed to the field's declaring type, and
+     * anything whose owner cannot be named is skipped (conservative).
+     *
+     * <ul>
+     *   <li>{@code f} and {@code this.f} - a field of the enclosing type or an
+     *       inherited one (attributed to the declaring type in the hierarchy);</li>
+     *   <li>{@code super.f} - a superclass field;</li>
+     *   <li>{@code Type.f} - a static field of a declared type;</li>
+     *   <li>{@code x.f} - a field of the type of a resolvable local, parameter
+     *       or field {@code x}.</li>
+     * </ul>
+     *
+     * A nested/qualified field, an array access or a chained receiver is not
+     * tracked. Because a spurious key can never match a real changed field (the
+     * field would have to exist to change), the extra records can only
+     * over-select, never hide a change.
+     */
+    private void addFieldAccesses(DependencyGraph graph, MethodNode accessorNode,
+                                  String enclosingClassName, Node declaration, TypeIndex typeIndex) {
+
+        for (FieldAccessExpr access : declaration.findAll(FieldAccessExpr.class)) {
+            String owner = fieldAccessOwner(
+                    access.getScope(), enclosingClassName, declaration, typeIndex);
+            if (owner != null) {
+                graph.addFieldAccess(MemberId.simpleTypeName(owner),
+                        access.getNameAsString(), accessorNode);
+            }
+        }
+
+        for (NameExpr name : declaration.findAll(NameExpr.class)) {
+            String simple = name.getNameAsString();
+            if (typeIndex.containsType(simple)) {
+                // A type name used as a receiver (handled by the field-access
+                // loop) or in a static reference, not a field read.
+                continue;
+            }
+            String declaring = typeIndex.declaringTypeOfField(enclosingClassName, simple);
+            if (declaring != null) {
+                graph.addFieldAccess(declaring, simple, accessorNode);
+            }
+        }
+    }
+
+    /**
+     * The declaring type of the field named by a {@code FieldAccessExpr}, i.e.
+     * the type whose field {@code scope.f} is, or null when it cannot be named.
+     * Only the owner's SIMPLE name is returned (see
+     * {@link DependencyGraph#addFieldAccess}).
+     */
+    private static String fieldAccessOwner(Expression scope, String enclosingClassName,
+                                           Node declaration, TypeIndex typeIndex) {
+        Expression receiver = scope;
+        while (receiver instanceof EnclosedExpr) {
+            receiver = ((EnclosedExpr) receiver).getInner();
+        }
+        if (receiver instanceof ThisExpr) {
+            return enclosingClassName;
+        }
+        if (receiver instanceof SuperExpr) {
+            String superClass = typeIndex.superclassSimpleName(enclosingClassName);
+            return superClass == null || superClass.isEmpty() ? null : superClass;
+        }
+        if (receiver instanceof NameExpr) {
+            String name = ((NameExpr) receiver).getNameAsString();
+            if (typeIndex.containsType(name)) {
+                // Type.f - a static field of a declared type.
+                return name;
+            }
+            String localType = localOrParameterType(declaration, name);
+            if (localType != null && !localType.isEmpty()) {
+                return MemberId.simpleTypeName(localType);
+            }
+            String fieldType = typeIndex.fieldType(enclosingClassName, name);
+            if (fieldType != null && !fieldType.isEmpty()) {
+                return MemberId.simpleTypeName(fieldType);
+            }
+        }
+        // A chained/array/nested receiver or an unresolved name: not tracked.
+        return null;
+    }
+
 
     /**
      * The declared parameter types of a member, canonicalised for IDENTITY with

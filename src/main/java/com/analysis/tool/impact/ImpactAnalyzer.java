@@ -280,14 +280,54 @@ public class ImpactAnalyzer {
         String className = current.getClassName();
         String methodName = current.getMethodName();
 
+        Integer arity;
+        List<String> declaredTypes;
+        if (depth == 1) {
+            // The seed's signature comes from the changed MemberId: its own node
+            // may be a call-site node whose "types" are inferred arguments.
+            declaredTypes = seedParameterTypes.get(current);
+            arity = seedArities.get(current);
+            // TASK 4: the changed member is itself the declaration, so if its
+            // last parameter is an array/varargs the call-site arity is NOT a
+            // sound filter - a varargs call site may pass any number of
+            // arguments (e.g. f(int...) called as f(1,2,3)). Arity narrowing is
+            // therefore dropped for such a seed, mirroring the beyond-first-hop
+            // rule, so those call sites are not wrongly excluded.
+            if (declaredTypes != null && lastParameterIsArrayLike(declaredTypes)) {
+                arity = null;
+            }
+        } else if (current.hasParameterTypes()) {
+            // TASK 4: beyond the first hop every node is a known declaration, so
+            // its own signature is available and is used to preserve overload
+            // identity through the chain - a change reached via A.a() must not
+            // also implicate the callers of an unrelated overload A.a(int).
+            // Arity is a safe filter only when the member cannot be varargs: a
+            // trailing "T[]" is indistinguishable from "T..." and a varargs
+            // call site passes a variable number of arguments, so arity
+            // narrowing is dropped then (the type filter still applies, and
+            // stays conservative).
+            declaredTypes = current.getParameterTypes();
+            arity = lastParameterIsArrayLike(declaredTypes) ? null : declaredTypes.size();
+        } else {
+            arity = null;
+            declaredTypes = null;
+        }
+
         // A constructor's class is resolved ("new X(...)"), so it must be
         // matched by class, not by the "<init>" name shared by every class.
+        // TASK 4: when the changed constructor's declared parameter types are
+        // known, narrowing also uses them, so A(int) and A(String) callers are
+        // kept apart (previously only arity was used, over-selecting the other
+        // same-arity overload). Package-awareness is preserved in both forms.
         if (MemberId.CONSTRUCTOR_NAME.equals(methodName)
                 && !DependencyGraph.UNKNOWN_CLASS.equals(className)) {
-            Integer arity = seedArities.get(current);
+            int ctorArity = arity == null ? MemberId.UNKNOWN_ARITY : arity;
+            if (declaredTypes != null && !declaredTypes.isEmpty()) {
+                return graph.getConstructorCallersByTypes(
+                        className, current.getPackageName(), ctorArity, declaredTypes);
+            }
             return graph.getConstructorCallers(
-                    className, current.getPackageName(),
-                    arity == null ? MemberId.UNKNOWN_ARITY : arity);
+                    className, current.getPackageName(), ctorArity);
         }
 
         // A known declaring class enables class- and hierarchy-scoped matching
@@ -297,8 +337,6 @@ public class ImpactAnalyzer {
         // UNKNOWN.m. An unknown class keeps the historical name-based matching,
         // because no narrower information is available.
         Set<String> acceptableClasses = acceptableClasses(graph, current);
-        Integer arity = depth == 1 ? seedArities.get(current) : null;
-        List<String> declaredTypes = depth == 1 ? seedParameterTypes.get(current) : null;
 
         if (acceptableClasses == null) {
             if (arity != null && arity >= 0) {
@@ -355,6 +393,20 @@ public class ImpactAnalyzer {
             }
         }
         return classes;
+    }
+
+    /**
+     * True when the last declared parameter type carries an array/varargs
+     * decoration, so its arity cannot be used as a narrowing filter: a varargs
+     * call site may pass any number of arguments, and a varargs parameter is
+     * canonically indistinguishable from an array one (TASK 4).
+     */
+    private static boolean lastParameterIsArrayLike(List<String> declaredTypes) {
+        if (declaredTypes.isEmpty()) {
+            return false;
+        }
+        String last = declaredTypes.get(declaredTypes.size() - 1);
+        return last.endsWith("[]") || last.endsWith("...");
     }
 
     private boolean hasUnexploredCaller(

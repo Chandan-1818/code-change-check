@@ -224,6 +224,11 @@ public class ChangeImpactAnalyzer {
 
             Set<MemberId> changedMembers = new HashSet<>();
             Set<String> removedMethodNames = new HashSet<>();
+            // TASK 4: fields changed/removed by a non-method change, keyed
+            // "ClassName#field". Their readers/writers become extra seeds, so a
+            // field change reaches code that uses the field without calling any
+            // method of the declaring class.
+            Set<String> changedFields = new LinkedHashSet<>();
             Set<String> expandedFiles = new java.util.TreeSet<>();
             Set<String> unparsedFiles = new java.util.TreeSet<>();
             // T3: member-level detail for the live workflow's display.
@@ -312,6 +317,10 @@ public class ChangeImpactAnalyzer {
                             changedMembers.add(
                                     toMemberId(member).withArity(MemberId.UNKNOWN_ARITY));
                         }
+                        // TASK 4: record which fields actually changed, so their
+                        // readers/writers can be seeded as extra impact sources.
+                        changedFields.addAll(
+                                nonMethodDetector.changedFields(oldSource, newSource));
                     } else if (changed.isEmpty()
                             && changeResult.getRemovedMethods().isEmpty()
                             && nonMethodDetector.differsStructurally(oldSource, newSource)) {
@@ -424,6 +433,20 @@ public class ChangeImpactAnalyzer {
 
             DependencyGraph graph =
                     new DependencyGraphBuilder().buildFromSources(allSources);
+
+            // TASK 4: a changed field also seeds the methods that read or write
+            // it, so a field change reaches code that USES the field without
+            // calling any method of the declaring class (the gap the call graph
+            // alone cannot bridge). These seeds are added to the conservative
+            // superset, never used to narrow it.
+            if (!changedFields.isEmpty()) {
+                for (MethodNode accessor : graph.getFieldAccessors(changedFields)) {
+                    MemberId seed = memberIdOf(accessor);
+                    changedMembers.add(seed);
+                    changedMemberLabels.add(
+                            seed.getClassName() + "#" + seed.getMemberName());
+                }
+            }
 
             ImpactAnalyzer impactAnalyzer = new ImpactAnalyzer();
 
@@ -540,6 +563,21 @@ public class ChangeImpactAnalyzer {
         return MemberId.forMethod(
                 member.getClassName(), member.getPackageName(),
                 member.getName(), member.getArity(), member.getParameterTypes());
+    }
+
+    /**
+     * Maps a graph node back to an identity, used to seed a field's
+     * readers/writers as changed members (TASK 4). The arity is deliberately
+     * unknown: the node's own signature may be a call-site node, and the seed is
+     * matched by class and name (a superset, never a narrowing).
+     */
+    private MemberId memberIdOf(MethodNode node) {
+        if (MemberId.CONSTRUCTOR_NAME.equals(node.getMethodName())) {
+            return MemberId.forConstructor(node.getClassName(), node.getPackageName(),
+                    MemberId.UNKNOWN_ARITY, Collections.<String>emptyList());
+        }
+        return MemberId.forMethod(node.getClassName(), node.getPackageName(),
+                node.getMethodName(), MemberId.UNKNOWN_ARITY, Collections.<String>emptyList());
     }
 
     /**

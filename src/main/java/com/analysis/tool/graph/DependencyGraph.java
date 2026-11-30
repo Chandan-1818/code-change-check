@@ -1,6 +1,7 @@
 package com.analysis.tool.graph;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -89,6 +90,49 @@ public class DependencyGraph {
     /** Attaches the revision-wide type index used to resolve the edges (M2). */
     public void setTypeIndex(TypeIndex typeIndex) {
         this.typeIndex = typeIndex;
+    }
+
+    /**
+     * TASK 4: methods that read or write a field, keyed by
+     * "{@code SimpleClassName#fieldName}". The key deliberately uses the SIMPLE
+     * class name (both the change detector and the builder know it), matching
+     * the rest of the tool's conservative stance: two classes that share a
+     * simple name in different packages collapse into one key, which can only
+     * over-select, never hide a change.
+     *
+     * <p>Purely additive metadata: when a field changes, the methods that touch
+     * it are added as extra conservative impact seeds, so a field change reaches
+     * code that USES the field without calling any method of the declaring
+     * class. It never removes an edge or a selection.
+     */
+    private final Map<String, Set<MethodNode>> fieldAccessors = new HashMap<>();
+
+    /**
+     * TASK 4: records that {@code accessor} reads or writes the field
+     * {@code className#fieldName}.
+     */
+    public void addFieldAccess(String className, String fieldName, MethodNode accessor) {
+        if (className == null || className.isEmpty()
+                || fieldName == null || fieldName.isEmpty() || accessor == null) {
+            return;
+        }
+        fieldAccessors.computeIfAbsent(className + "#" + fieldName, k -> new HashSet<>())
+                .add(accessor);
+    }
+
+    /**
+     * TASK 4: every recorded reader/writer of any of the given
+     * "{@code ClassName#fieldName}" keys.
+     */
+    public Set<MethodNode> getFieldAccessors(Collection<String> fieldKeys) {
+        Set<MethodNode> result = new HashSet<>();
+        if (fieldKeys == null) {
+            return result;
+        }
+        for (String key : fieldKeys) {
+            result.addAll(fieldAccessors.getOrDefault(key, Collections.<MethodNode>emptySet()));
+        }
+        return result;
     }
 
     /**
@@ -312,8 +356,24 @@ public class DependencyGraph {
     public Set<MethodNode> getConstructorCallersByTypes(
             String className, int arity, List<String> declaredParameterTypes) {
 
+        return getConstructorCallersByTypes(className, null, arity, declaredParameterTypes);
+    }
+
+    /**
+     * Package-aware form of
+     * {@link #getConstructorCallersByTypes(String, int, List)} (TASK 4): narrows
+     * by call-site arity AND declared parameter types AND, when the declaring
+     * package is known, keeps only callers of that exact qualified type. This
+     * separates both overloaded constructors ({@code A(int)} vs
+     * {@code A(String)}) and same-named constructors in different packages
+     * ({@code alpha.A} vs {@code beta.A}) in a single lookup.
+     */
+    public Set<MethodNode> getConstructorCallersByTypes(
+            String className, String packageName, int arity,
+            List<String> declaredParameterTypes) {
+
         return getCallersScoped(MemberId.CONSTRUCTOR_NAME, arity,
-                declaredParameterTypes, constructorClasses(className, null));
+                declaredParameterTypes, constructorClasses(className, packageName));
     }
 
     /**

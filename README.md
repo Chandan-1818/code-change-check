@@ -643,10 +643,15 @@ mvn test -Dtest="!*IntegrationTest,!*ExecuteTest,!FaultInjection*"
 ### Verification Evidence
 
 Real command output for every accepted milestone is committed under
-[`docs/verification/`](docs/verification/). The current recorded run of this feature is:
+[`docs/verification/`](docs/verification/). The current recorded runs of this feature are:
 
 | Evidence | Command |
 |---|---|
+| `2026-11-30-task4-focused-tests.log` | focused TASK 4 batch (68 tests) |
+| `2026-11-30-task4-after-impactfix-full-test.log` | full `mvn -o test` (533 tests) |
+| `2026-11-30-task4-package.log` | `mvn -o clean package` (533 tests + shaded JAR) |
+| `2026-11-29-task3-focused-tests.log` | focused TASK 3 batch (88 tests) |
+| `2026-11-29-task3-full-test.log` | full `mvn -o test` (515 tests) |
 | `2026-11-02-remote-interactive-focused-tests.txt` | focused new suite (39 tests) |
 | `2026-11-02-remote-interactive-mvn-test-full.txt` | `mvn -B clean test` (403 tests) |
 | `2026-11-02-remote-interactive-mvn-package.txt` | `mvn -B package` (403 tests + shaded JAR) |
@@ -706,7 +711,7 @@ The remote and interactive entry points are hardened against the risks of runnin
 ## Current Limitations
 
 1. **Project Type Support:** The target repository must be a single-module Java project managed with Apache Maven and JUnit 5. Multi-module Maven builds and JUnit 4 suites are rejected by preflight validation.
-2. **Class Name Resolution in Graph:** Method call edges match member names and arities; full callee type resolution is not yet implemented (callee class names in un-instantiated static calls remain `UNKNOWN`).
+2. **Call-Site and Field Resolution in the Graph:** Method/constructor edges use signature-aware member identity (class + package + name + canonical declared parameter types) at every hop, and a changed field also reaches its readers/writers through **shallow, syntactic** field-access edges. This is **not** full Java compiler-level resolution: a callee class that cannot be resolved stays `UNKNOWN` and is matched conservatively (over-select, never under-select), field analysis is not data-flow (a field reached only through a nested/array/chained receiver is not linked), and field keys use the simple class name.
 3. **Non-Java Changes:** Changes to non-Java files cannot be analysed at member level. A `pom.xml`/resource change triggers a safe `FALLBACK` selection that selects all discovered tests; a change set with *only* other-language/documentation/asset files is reported and not tested, since those languages are outside the current Java testing scope.
 4. **Isolated Execution Requirements:** Test execution (`--execute`) requires Maven (`mvn`) to be installed and available on the system PATH.
 5. **Remote Cloning:** A remote URL requires network access and JGit support for the transport; private repositories require credentials to be configured through the secure mechanism described above.

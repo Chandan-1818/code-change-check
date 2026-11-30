@@ -1,11 +1,16 @@
 package com.analysis.tool.impact;
 
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Set;
 
 import com.analysis.tool.parser.JavaParserAnalyzer;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.ImportDeclaration;
+import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.body.AnnotationDeclaration;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
 import com.github.javaparser.ast.body.ConstructorDeclaration;
@@ -13,6 +18,7 @@ import com.github.javaparser.ast.body.EnumDeclaration;
 import com.github.javaparser.ast.body.FieldDeclaration;
 import com.github.javaparser.ast.body.InitializerDeclaration;
 import com.github.javaparser.ast.body.RecordDeclaration;
+import com.github.javaparser.ast.body.TypeDeclaration;
 import com.github.javaparser.ast.body.VariableDeclarator;
 
 /**
@@ -107,6 +113,62 @@ public class NonMethodChangeDetector {
             return false;
         }
         return !normalised(oldSource).equals(normalised(newSource));
+    }
+
+    /**
+     * TASK 4: the fields that existed in the old source and were CHANGED or
+     * REMOVED in the new one, keyed "{@code SimpleClassName#fieldName}". A pure
+     * field addition is not reported (it cannot alter the behaviour of existing
+     * code). Used to add the methods that read or write a changed field as
+     * conservative impact seeds, so a field change reaches code that USES the
+     * field without calling any method of the declaring class.
+     *
+     * A blank side returns an empty set: an added or deleted file has no
+     * comparable old field, and the caller already expands every member.
+     */
+    public Set<String> changedFields(String oldSource, String newSource) {
+        if (isBlank(oldSource) || isBlank(newSource)) {
+            return Collections.emptySet();
+        }
+        Map<String, String> oldFields = fieldFingerprints(oldSource);
+        Map<String, String> newFields = fieldFingerprints(newSource);
+        Set<String> changed = new LinkedHashSet<>();
+        for (Map.Entry<String, String> entry : oldFields.entrySet()) {
+            String now = newFields.get(entry.getKey());
+            if (now == null || !now.equals(entry.getValue())) {
+                changed.add(entry.getKey());
+            }
+        }
+        return changed;
+    }
+
+    /**
+     * One entry per declared field, keyed "{@code SimpleClassName#fieldName}",
+     * with a fingerprint of its modifiers, annotations and declaration. The
+     * enclosing type is the nearest type declaration ancestor, so two classes in
+     * one file do not collide.
+     */
+    private static Map<String, String> fieldFingerprints(String source) {
+        CompilationUnit cu = JavaParserAnalyzer.parseWithoutComments(source);
+        Map<String, String> fields = new LinkedHashMap<>();
+        for (FieldDeclaration field : cu.findAll(FieldDeclaration.class)) {
+            String owner = enclosingTypeName(field);
+            for (VariableDeclarator variable : field.getVariables()) {
+                fields.put(owner + "#" + variable.getNameAsString(),
+                        field.getModifiers() + "|" + field.getAnnotations() + "|" + variable);
+            }
+        }
+        return fields;
+    }
+
+    private static String enclosingTypeName(Node node) {
+        Node current = node.getParentNode().orElse(null);
+        while (current != null && !(current instanceof TypeDeclaration)) {
+            current = current.getParentNode().orElse(null);
+        }
+        return current instanceof TypeDeclaration
+                ? ((TypeDeclaration<?>) current).getNameAsString()
+                : "UNKNOWN";
     }
 
     private static String normalised(String source) {
