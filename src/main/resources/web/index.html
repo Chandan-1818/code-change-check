@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Change-Sensitive Regression Testing - Local Dashboard</title>
+<link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+<header class="app-header">
+  <div class="wrap header-inner">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">CRT</span>
+      <div>
+        <h1>Change-Sensitive Regression Testing</h1>
+        <p class="subtitle">Local dashboard &mdash; reuses the existing analysis, selection, generation and execution engine.</p>
+      </div>
+    </div>
+    <div class="local-note" title="The server only listens on the loopback interface.">
+      <span class="dot"></span> Bound to localhost only
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+
+  <!-- ============================ SETUP ============================ -->
+  <section class="card" id="setup-card">
+    <div class="card-head">
+      <h2>1. Repository &amp; operation</h2>
+      <p class="hint">Default comparison uses the two most recent commits. Provide a base and target revision to compare specific commits.</p>
+    </div>
+
+    <div class="field">
+      <label for="repo-url">Git repository URL</label>
+      <input id="repo-url" type="text" autocomplete="off" spellcheck="false"
+             placeholder="https://github.com/owner/repo.git" />
+      <p class="field-hint">Accepted: https://, ssh://, git://, file:// or user@host:path.</p>
+    </div>
+
+    <details class="advanced">
+      <summary>Advanced &mdash; custom revisions (optional)</summary>
+      <div class="grid-2">
+        <div class="field">
+          <label for="base-rev">Base revision (older)</label>
+          <input id="base-rev" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. HEAD~1 or a commit SHA" />
+        </div>
+        <div class="field">
+          <label for="target-rev">Target revision (newer)</label>
+          <input id="target-rev" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. HEAD or a commit SHA" />
+        </div>
+      </div>
+      <p class="field-hint">Leave both blank to compare the latest two commits. If given, both must be provided.</p>
+    </details>
+
+    <div class="operations">
+      <button class="op-btn" data-op="analyze">
+        <span class="op-title">Analyze Changes</span>
+        <span class="op-desc">Change set, dependency graph and impact analysis. No build or test execution.</span>
+      </button>
+      <button class="op-btn" data-op="select">
+        <span class="op-title">Analyze &amp; Select Regression Tests</span>
+        <span class="op-desc">Impact analysis plus regression test selection. No test execution.</span>
+      </button>
+      <button class="op-btn danger" data-op="generate">
+        <span class="op-title">Generate JUnit Tests</span>
+        <span class="op-desc">Generates and compiles JUnit 5 tests. Runs repository code to capture oracles.</span>
+        <span class="op-badge">Runs code</span>
+      </button>
+      <button class="op-btn danger" data-op="full">
+        <span class="op-title">Full Regression Workflow</span>
+        <span class="op-desc">Analysis, selection, generation and isolated Maven test execution.</span>
+        <span class="op-badge">Runs code &amp; tests</span>
+      </button>
+    </div>
+
+    <div class="threshold-inline">
+      <label for="threshold-run">Failure-detection threshold</label>
+      <input id="threshold-run" type="number" min="50" max="100" step="1" value="90" />
+      <span class="unit">%</span>
+      <span class="field-hint inline">Default 90%, range 50&ndash;100%. Applied when the workflow runs.</span>
+    </div>
+
+    <div id="setup-error" class="alert alert-error hidden" role="alert"></div>
+  </section>
+
+  <!-- ========================== PROGRESS =========================== -->
+  <section class="card hidden" id="progress-card">
+    <div class="card-head">
+      <h2>2. Execution progress</h2>
+      <p class="hint" id="progress-subtitle">Stages reported by the engine. Percentages are never invented.</p>
+    </div>
+    <div id="progress-message" class="progress-message"></div>
+    <ol id="stage-timeline" class="timeline"></ol>
+  </section>
+
+  <!-- ========================== RESULTS ============================ -->
+  <section class="hidden" id="results-region">
+
+    <!-- Final summary block -->
+    <section class="card summary-card" id="summary-card">
+      <div class="card-head">
+        <h2>Final result</h2>
+        <p class="hint" id="summary-operation"></p>
+      </div>
+      <div class="summary-grid" id="summary-grid"></div>
+      <div class="summary-actions">
+        <button class="btn secondary" id="btn-view-report">View full report</button>
+        <button class="btn secondary" id="btn-view-log">View execution log</button>
+      </div>
+    </section>
+
+    <!-- Four independent metrics -->
+    <section class="metric-row" id="metric-row"></section>
+
+    <!-- A. Repository -->
+    <section class="card" id="section-repository">
+      <div class="card-head"><h2>A. Repository</h2></div>
+      <div class="kv" id="repository-body"></div>
+    </section>
+
+    <!-- B. Change analysis -->
+    <section class="card" id="section-changes">
+      <div class="card-head"><h2>B. Change analysis</h2></div>
+      <div class="stat-grid" id="change-stats"></div>
+      <div id="change-details"></div>
+    </section>
+
+    <!-- C. Test selection -->
+    <section class="card" id="section-selection">
+      <div class="card-head"><h2>C. Test selection</h2></div>
+      <div class="stat-grid" id="selection-stats"></div>
+      <div id="selection-lists"></div>
+    </section>
+
+    <!-- D. Test generation -->
+    <section class="card" id="section-generation">
+      <div class="card-head"><h2>D. Test generation</h2></div>
+      <div class="stat-grid" id="generation-stats"></div>
+      <p class="muted" id="generation-summary"></p>
+    </section>
+
+    <!-- E. Test execution -->
+    <section class="card" id="section-execution">
+      <div class="card-head"><h2>E. Test execution</h2></div>
+      <div class="stat-grid" id="execution-stats"></div>
+      <div class="exec-meta" id="execution-meta"></div>
+      <div id="failure-container"></div>
+    </section>
+
+    <!-- Threshold configuration -->
+    <section class="card" id="section-threshold">
+      <div class="card-head">
+        <h2>Failure-detection threshold</h2>
+        <p class="hint">Changing the threshold recalculates the regression-detection classification without rerunning any test.</p>
+      </div>
+      <div class="threshold-control">
+        <input type="range" id="threshold-range" min="50" max="100" step="1" value="90" />
+        <input type="number" id="threshold-number" min="50" max="100" step="1" value="90" />
+        <span class="unit">%</span>
+        <span id="threshold-status" class="threshold-status"></span>
+      </div>
+      <div class="stat-grid" id="threshold-stats"></div>
+      <p class="muted" id="regression-message"></p>
+    </section>
+
+  </section>
+</main>
+
+<!-- ===================== SECURITY CONFIRMATION ===================== -->
+<div class="modal-backdrop hidden" id="confirm-modal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <h2 id="confirm-title">Security confirmation required</h2>
+    <p>This operation runs <strong>build scripts and/or tests from the target repository</strong>. Those scripts and tests are arbitrary code and will execute on this machine.</p>
+    <ul class="modal-list">
+      <li>The repository is cloned into a dedicated temporary workspace and is deleted afterwards.</li>
+      <li>The original remote repository is never modified and is never pushed to.</li>
+      <li>The dashboard server only listens on the loopback interface.</li>
+      <li>Running untrusted code is never completely safe &mdash; only proceed for repositories you trust.</li>
+    </ul>
+    <p class="modal-op" id="confirm-op"></p>
+    <label class="confirm-check">
+      <input type="checkbox" id="confirm-checkbox" />
+      I understand that this runs repository code, and I want to proceed.
+    </label>
+    <div class="modal-actions">
+      <button class="btn secondary" id="confirm-cancel">Cancel</button>
+      <button class="btn primary" id="confirm-accept" disabled>Run operation</button>
+    </div>
+  </div>
+</div>
+
+<!-- ========================= LOG / REPORT ========================= -->
+<div class="modal-backdrop hidden" id="viewer-modal">
+  <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="viewer-title">
+    <div class="viewer-head">
+      <h2 id="viewer-title">Report</h2>
+      <div class="tabs">
+        <button class="tab active" data-tab="report">Terminal report</button>
+        <button class="tab" data-tab="log">Maven execution log</button>
+      </div>
+    </div>
+    <pre class="viewer-body" id="viewer-body"></pre>
+    <div class="modal-actions">
+      <button class="btn secondary" id="viewer-close">Close</button>
+    </div>
+  </div>
+</div>
+
+<footer class="app-footer">
+  <div class="wrap">
+    <span>Local, read-only comparison. Remote repositories are never modified.</span>
+  </div>
+</footer>
+
+<script src="/app.js"></script>
+</body>
+</html>
