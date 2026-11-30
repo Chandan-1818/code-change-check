@@ -97,19 +97,41 @@ public final class SurefireReportParser {
                 className = classFromName(rawName);
             }
             TestResult.Status status;
+            Element detailElement = null;
             if (testCase.getElementsByTagName("skipped").getLength() > 0) {
                 status = TestResult.Status.SKIPPED;
             } else if (testCase.getElementsByTagName("error").getLength() > 0) {
                 status = TestResult.Status.ERROR;
+                detailElement = (Element) testCase.getElementsByTagName("error").item(0);
             } else if (testCase.getElementsByTagName("failure").getLength() > 0) {
                 status = TestResult.Status.FAILED;
+                detailElement = (Element) testCase.getElementsByTagName("failure").item(0);
             } else {
                 status = TestResult.Status.PASSED;
             }
             results.add(new TestResult(className, methodName(rawName), status,
-                    parseTime(testCase.getAttribute("time"))));
+                    parseTime(testCase.getAttribute("time")),
+                    attributeOrNull(detailElement, "type"),
+                    attributeOrNull(detailElement, "message"),
+                    textOrNull(detailElement)));
         }
         return results;
+    }
+
+    private static String attributeOrNull(Element element, String name) {
+        if (element == null) {
+            return null;
+        }
+        String value = element.getAttribute(name);
+        return value == null || value.isEmpty() ? null : value;
+    }
+
+    private static String textOrNull(Element element) {
+        if (element == null) {
+            return null;
+        }
+        String text = element.getTextContent();
+        return text == null || text.trim().isEmpty() ? null : text;
     }
 
     /** JUnit 5 parameterised/repeated cases embed the arguments: strip them. */

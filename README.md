@@ -13,16 +13,17 @@ A lightweight, deterministic regression test selection (RTS) engine for Java pro
 6. [Installation & Setup](#installation--setup)
 7. [Maven Build Instructions](#maven-build-instructions)
 8. [Live Demo Launch Command](#live-demo-launch-command)
-9. [Interactive Session](#interactive-session)
-10. [Remote Git Repository URL](#remote-git-repository-url)
-11. [Command-Line Arguments & Options](#command-line-arguments--options)
-12. [Multi-Language Change Handling](#multi-language-change-handling)
-13. [Expected Output](#expected-output)
-14. [Running Existing Tests](#running-existing-tests)
-15. [Distinction of Core Functionalities](#distinction-of-core-functionalities)
-16. [Security & Reliability](#security--reliability)
-17. [Current Limitations](#current-limitations)
-18. [Project Structure](#project-structure)
+9. [Local Web Dashboard](#local-web-dashboard)
+10. [Interactive Session](#interactive-session)
+11. [Remote Git Repository URL](#remote-git-repository-url)
+12. [Command-Line Arguments & Options](#command-line-arguments--options)
+13. [Multi-Language Change Handling](#multi-language-change-handling)
+14. [Expected Output](#expected-output)
+15. [Running Existing Tests](#running-existing-tests)
+16. [Distinction of Core Functionalities](#distinction-of-core-functionalities)
+17. [Security & Reliability](#security--reliability)
+18. [Current Limitations](#current-limitations)
+19. [Project Structure](#project-structure)
 
 ---
 
@@ -39,8 +40,9 @@ This project addresses these challenges by computing fine-grained, member-level 
 
 ## How the System Works
 
-The engine is repository-independent and can be driven three ways, all sharing the
-*same* analysis pipeline (`AnalysisWorkflow`): a **local repository** (positional or
+The engine is repository-independent and can be driven four ways, all sharing the
+*same* analysis pipeline (`AnalysisWorkflow`): a **local web dashboard** (`--web`,
+the primary demonstration interface), a **local repository** (positional or
 `--repo=`), a **remote Git URL** cloned into a temporary workspace
 (`--url=`), or an **interactive session** (`--interactive`).
 
@@ -286,6 +288,169 @@ counted as not executed. Generated tests carry a `[generated]` marker throughout
 
 ---
 
+## Local Web Dashboard
+
+The dashboard is the **primary interface** for the live demonstration; the command
+line described above remains fully available as a fallback. It is a small, local,
+loopback-only web application that drives the **same** `AnalysisWorkflow` pipeline
+used by the CLI — the UI never re-implements impact analysis, test selection or
+classification, and every value it shows comes from the engine's own result.
+
+### Launching
+
+```powershell
+java -jar target/CODE-CHANGE-ANALYSIS-1.0-SNAPSHOT.jar --web
+```
+
+* The server binds to the **loopback address only** (`InetAddress.getLoopbackAddress()`,
+  `localhost`) — it is never exposed on the network.
+* It listens on port `8080` by default; choose another with `--port=<n>`:
+
+  ```powershell
+  java -jar target/CODE-CHANGE-ANALYSIS-1.0-SNAPSHOT.jar --web --port=8123
+  ```
+
+* The default browser is opened automatically at `http://localhost:<port>/`. Add
+  `--no-open` to suppress that (e.g. on a headless machine) and open the URL manually.
+* The dashboard URL is always `http://localhost:<port>/`.
+
+### Repository input and commit comparison
+
+1. Paste a Git repository URL into **Repository URL**. `https`, `http`, `ssh`,
+   scp-like and `file://` URLs are accepted; a malformed URL is rejected with a
+   clear error before anything is cloned or executed.
+2. By default the **latest two commits** of the default branch are compared. Expand
+   **Advanced: compare specific commits** to enter an explicit **base** and
+   **target** revision — they must be supplied together (one without the other is
+   rejected).
+3. After a run the dashboard shows the repository name, branch, base revision and
+   target revision it actually used.
+
+The repository is cloned into the same isolated temporary workspace the CLI uses;
+your own repositories and the remote are never modified.
+
+### The four operations
+
+| Button | What it does | Runs repository code? |
+|---|---|---|
+| **Analyze changes** | File diff, classification, member diff, dependency graph and impact analysis | No |
+| **Analyze & select regression tests** | The analysis plus regression test selection | No |
+| **Generate JUnit tests** | Generates the local JUnit 5 characterization suite | Yes — may compile/run code |
+| **Full regression workflow** | Analysis, selection, generation and Maven execution | Yes — runs build scripts & tests |
+
+* Each button performs exactly the operation it advertises, through the shared engine.
+* A second workflow **cannot** be started while one is running (the server refuses it
+  with HTTP `409`); the UI disables its controls until the run finishes.
+* Long-running jobs stream their **real** workflow stages to the timeline (Cloning
+  repository, Discovering project structure, Detecting build system, Analyzing
+  changes, Building dependency graph, Identifying impacted methods, Selecting
+  regression tests, Generating JUnit tests, Compiling, Executing tests, Calculating
+  results, Preparing report). **No progress percentage is fabricated** — only the
+  stages the engine actually reports are shown.
+
+### Security warning and confirmation
+
+Before any operation that runs code from the repository — **Generate JUnit tests**
+and **Full regression workflow** — the dashboard shows a warning that the
+repository's build scripts and tests will execute on this machine and requires an
+explicit confirmation. Execution never happens without it, the isolated temporary
+checkout is used as in the CLI, and the original remote repository is never
+modified.
+
+### Understanding the results
+
+The dashboard deliberately separates four independent facts about a run. A target
+project whose own tests fail does **not** mean the workflow failed.
+
+| Metric | Meaning |
+|---|---|
+| **Workflow status** | `COMPLETED`, `ABORTED`, or `INFRASTRUCTURE ERROR` — whether the tool itself ran to completion. |
+| **Target test result** | `PASSED`, `FAILURES DETECTED`, `TEST ERRORS`, `BUILD/COMPILATION ERROR`, or `NOT EXECUTED` — the outcome of the target project's own tests. |
+| **Regression detection effectiveness** | `SUCCESS`, `BELOW THRESHOLD`, or `NOT EVALUATED` — how well the selected tests detected the failures the full suite observed (see FDR below). |
+| **Test reduction** | How many tests were *not* selected: `((Total Tests − Selected Tests) / Total Tests) × 100`. |
+
+The results dashboard also reports the change analysis (changed files, classes and
+methods; directly/transitively impacted methods; unresolved dependencies), the test
+selection (total/selected/excluded tests, generated tests selected, reduction %,
+confidence and per-test reasons, with expandable selected/excluded lists), test
+generation (generated classes/methods, compiled and executed generated tests,
+generation failures, unsupported methods and reasons), and test execution (total,
+passed, failed, errors, skipped, compilation status, Maven build status, duration
+and log location, with per-failure detail — test class, method, failure/error type,
+expected vs actual, message, and an expandable stack trace).
+
+#### Failure Detection Rate (FDR) and the 90% threshold
+
+```
+FDR = (Failures detected by the selected tests
+       / Failures observed in the full test suite) × 100
+```
+
+* The FDR measures **whether regression test selection successfully detects the
+  failures found by the full test suite** — it is **not** a pass rate and does not
+  measure whether individual tests pass.
+* The **required threshold is 90%** by default and is configurable in the dashboard
+  over the range **50%–100%**.
+* `FDR ≥ threshold` → **REGRESSION DETECTION: SUCCESS**;
+  `FDR < threshold` → **REGRESSION DETECTION: BELOW THRESHOLD**.
+* Failures are compared by **test identity** (`class#method`), never by raw counts
+  and never by message text — two different failing tests are never treated as the
+  same failure because they share a message.
+* If the full suite observed **no** failures, the result is **SUCCESS** with
+  "Failure Detection Rate: N/A (no failures observed)"; a 100% FDR is **never**
+  invented from a zero denominator.
+* If the full suite *did* observe failures but the selected run detected **none**,
+  the status is **BELOW THRESHOLD** with an FDR of 0% (a missed-failure case).
+* **Comparison validity:** both suites must run against the **same target commit**,
+  the same build environment and equivalent configuration. FDR is never computed
+  across different commits, and if the full suite has not run (or produced no
+  per-test detail, or failed to compile) the status is **NOT EVALUATED** rather than
+  guessed.
+
+#### Changing the threshold
+
+Move the threshold slider or type a value (50–100). The dashboard displays the
+current threshold, the FDR, the regression-detection status, the full-suite failure
+count, the number of failures the selection detected, and the number of missed
+failures. Changing the threshold **recalculates the classification without rerunning
+any tests** (the server re-evaluates the already-collected run results).
+
+### Typical summary block
+
+A finished full regression workflow presents a professional summary such as:
+
+```
+Workflow Status:           COMPLETED
+Regression Detection:      SUCCESS
+Failure Detection Rate:    100.0%
+Required Threshold:        90%
+Repository:                owner/repo
+Base Commit:               1a2b3c4
+Target Commit:             5d6e7f8
+Changed Methods:           2
+Selected Tests:            4 / 12
+Test Reduction:            66.7%
+Full Suite Result:         3 failed, 9 passed
+Selected Suite Result:     3 failed, 1 passed
+Missed Failures:           0
+Target Test Result:        FAILURES DETECTED
+Maven Build Status:        SUCCESS
+```
+
+All values are produced from a real execution; none are invented.
+
+### Known limitations of the dashboard
+
+* It is a **local, single-user** tool bound to loopback; it is not designed to be
+  deployed on a network or the internet.
+* It adds **no new runtime dependency** (the JDK's built-in `com.sun.net.httpserver`
+  is used) and no external database, cloud service or AI API.
+* Only **one workflow runs at a time**.
+* The dashboard's accuracy is bounded by the engine's limitations listed under
+  [Current Limitations](#current-limitations).
+
+---
+
 ## Interactive Session
 
 Running the JAR with **no arguments from an interactive terminal**, or with the explicit
@@ -403,6 +568,9 @@ local `--repo=` form it accepts `--generate`, `--execute` and `--yes`, and it ne
 | `--generate` | Generates a JUnit 5 suite for the target revision and includes it in the selection | Disabled |
 | `--out=<dir>` | Directory `--generate` writes its suite to | `generated-tests` |
 | `--interactive` | Starts the interactive menu session regardless of the other arguments | Disabled |
+| `--web` | Starts the local web dashboard (primary interface) instead of the CLI | Disabled |
+| `--port=<n>` | Port for the `--web` dashboard | `8080` |
+| `--no-open` | With `--web`, do not open the browser automatically | Disabled |
 | `--yes` | Non-interactive confirmation required by `--execute` when the source is a **remote** URL | Disabled |
 | `-h`, `--help` | Prints CLI usage guide and options | - |
 | `-v`, `--version` | Prints application version | - |
@@ -647,6 +815,11 @@ Real command output for every accepted milestone is committed under
 
 | Evidence | Command |
 |---|---|
+| `2026-11-30-final-focused-tests.log` | focused final-task batch (34 tests) |
+| `2026-11-30-final-full-test.log` | full `mvn -o test` (567 tests) |
+| `2026-11-30-final-package.log` | `mvn -o clean package` (567 tests + shaded JAR) |
+| `2026-11-30-final-cli-help.txt` | `--help` (shows the `--web` dashboard mode) |
+| `2026-11-30-final-web-launch.txt` | packaged-JAR dashboard launch smoke check (`--web`, loopback `/api/health`, `/`, `/app.js`) |
 | `2026-11-30-task4-focused-tests.log` | focused TASK 4 batch (68 tests) |
 | `2026-11-30-task4-after-impactfix-full-test.log` | full `mvn -o test` (533 tests) |
 | `2026-11-30-task4-package.log` | `mvn -o clean package` (533 tests + shaded JAR) |
@@ -679,6 +852,8 @@ To maintain clarity, the system divides responsibilities across distinct modules
 | **Interactive Session** | `InteractiveCli` | Menu-driven end-to-end session (`--interactive`) | **Verified** |
 | **Multi-Language Classification** | `ChangedFileClassifier` | Classifies changed files into categories A–H and gates the Java scope | **Verified** |
 | **Workflow Orchestration** | `AnalysisWorkflow` | Single shared pipeline producing the consolidated report | **Verified** |
+| **Local Web Dashboard** | `WebServer`, `WebMain`, `resources/web/*` | Loopback-only browser UI driving the same engine (`--web`); no new dependency, no database, no cloud | **Verified** |
+| **Status Classification & FDR** | `WorkflowStatus`, `TestExecutionStatus`, `FailureDetection` | Separates workflow completion, target test result, regression-detection effectiveness and test reduction; computes the 90%-threshold FDR by test identity | **Verified** |
 
 ---
 
@@ -715,7 +890,7 @@ The remote and interactive entry points are hardened against the risks of runnin
 3. **Non-Java Changes:** Changes to non-Java files cannot be analysed at member level. A `pom.xml`/resource change triggers a safe `FALLBACK` selection that selects all discovered tests; a change set with *only* other-language/documentation/asset files is reported and not tested, since those languages are outside the current Java testing scope.
 4. **Isolated Execution Requirements:** Test execution (`--execute`) requires Maven (`mvn`) to be installed and available on the system PATH.
 5. **Remote Cloning:** A remote URL requires network access and JGit support for the transport; private repositories require credentials to be configured through the secure mechanism described above.
-6. **No External Database or Dashboard:** Results are output directly to the console or Markdown/JSON/CSV reports; no GUI dashboard or database backend is implemented.
+6. **Local Dashboard, No External Database:** A local, loopback-only web dashboard (`--web`) provides a graphical view of a run; results are otherwise output directly to the console or Markdown/JSON/CSV reports. The dashboard is a single-user, local-only tool and no database backend is implemented.
 7. **No External AI:** Test generation is fully local and deterministic — no external, cloud or paid AI service and no remote code generation is used.
 
 ---
@@ -751,7 +926,11 @@ d:/PROJECT/CODE-CHANGE-ANALYSIS
 |   |   |-- metrics/                      # Test and time reduction calculations
 |   |   |-- parser/                       # JavaParser AST visitor and method model
 |   |   |-- preflight/                    # Target repository preflight validation
+|   |   |-- progress/                     # Stage-based progress reporting (truthful, no percentages)
+|   |   |-- report/                       # Workflow/test execution status enums + 90%-FDR FailureDetection
+|   |   |-- web/                          # Loopback local web dashboard backend (HttpServer, JSON, jobs)
 |   |   `-- testgen/                      # Local JUnit characterization test generator
+|   |-- main/resources/web/               # Dashboard front end (index.html, styles.css, app.js)
 |   `-- test/java/com/analysis/tool/      # Complete JUnit test suite
 `-- target/
     `-- CODE-CHANGE-ANALYSIS-1.0-SNAPSHOT.jar  # Shaded executable JAR with all dependencies

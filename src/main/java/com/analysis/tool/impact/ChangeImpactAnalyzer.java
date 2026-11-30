@@ -20,6 +20,7 @@ import com.analysis.tool.graph.MethodNode;
 import com.analysis.tool.parser.JavaParserAnalyzer;
 import com.analysis.tool.parser.MethodInfo;
 import com.analysis.tool.parser.SourceParseException;
+import com.analysis.tool.progress.ProgressListener;
 
 /**
  * Orchestrates the full pipeline: given a source file's change between two
@@ -209,6 +210,27 @@ public class ChangeImpactAnalyzer {
             List<String> extraTestSources,
             int maxDepth,
             List<String> changedFilePaths) throws Exception {
+
+        return analyzeTransitively(repoPath, oldRevision, newRevision, fileMappings,
+                extraTestSources, maxDepth, changedFilePaths, ProgressListener.NOOP);
+    }
+
+    /**
+     * Same as the 7-argument form, plus a {@link ProgressListener} that is told
+     * the stage the analysis has actually reached (building the dependency graph,
+     * then identifying the impacted methods). No percentage is ever reported.
+     */
+    public TestSelectionReport analyzeTransitively(
+            String repoPath,
+            String oldRevision,
+            String newRevision,
+            List<FileMapping> fileMappings,
+            List<String> extraTestSources,
+            int maxDepth,
+            List<String> changedFilePaths,
+            ProgressListener progress) throws Exception {
+
+        ProgressListener stages = progress != null ? progress : ProgressListener.NOOP;
 
         GitAnalyzer gitAnalyzer = new GitAnalyzer(repoPath);
 
@@ -431,6 +453,7 @@ public class ChangeImpactAnalyzer {
                         Collections.<String>emptySet());
             }
 
+            stages.onStage(ProgressListener.BUILDING_GRAPH);
             DependencyGraph graph =
                     new DependencyGraphBuilder().buildFromSources(allSources);
 
@@ -448,6 +471,7 @@ public class ChangeImpactAnalyzer {
                 }
             }
 
+            stages.onStage(ProgressListener.IDENTIFYING_IMPACTED);
             ImpactAnalyzer impactAnalyzer = new ImpactAnalyzer();
 
             Set<String> selectedTests = new LinkedHashSet<>();

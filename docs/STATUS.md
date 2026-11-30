@@ -1,6 +1,60 @@
 # Implementation status (evidence-based)
 
-Latest (2026-11-30, branch feature/complete-live-demo): **TASK 4 — transitive impact identity,
+Latest (2026-11-30, branch feature/complete-live-demo): **FINAL TASK — local web dashboard, execution
+reporting correction and the 90% failure-detection threshold** — VERIFIED. The core engine was left
+intact; the task adds a loopback-only browser interface, separates workflow completion from the target
+project's test result, and classifies regression-detection effectiveness against a configurable 90%
+threshold. No architecture was rewritten, no dependency was added, and no existing test was weakened.
+
+**Production changes (additive).** Three new packages plus the dashboard front end:
+
+* `web/` — `WebServer` (JDK `com.sun.net.httpserver.HttpServer`, bound to `InetAddress.getLoopbackAddress()`
+  only; JSON request/response; single-job model; `409` on a duplicate run), `WebMain` (entry point,
+  `--port=`, `--no-open`), `WorkflowJob` (job state + truthful stage list) and `Json` (small parser/builder;
+  no JSON dependency). Operations: analyze / analyze+select / generate / full — all driven through the
+  existing `AnalysisWorkflow`.
+* `report/` — `WorkflowStatus`, `TestExecutionStatus`, `RegressionDetectionStatus` and `FailureDetection`
+  (FDR by test identity `Class#method`, default/min/max threshold 90/50/100, N/A on a zero denominator,
+  NOT_EVALUATED when the full-suite comparison is unavailable).
+* `progress/` — `ProgressListener` with the twelve real stage keys; the CLI stages are reported verbatim
+  and **no percentage is fabricated**.
+* Front end `src/main/resources/web/{index.html,styles.css,app.js}` — repository input, the four
+  operations, the security-confirmation modal, the stage timeline, the A–E result panels, the four
+  independent metrics, the threshold control and the log/report viewer.
+* Modified: `workflow/AnalysisWorkflow` (`Result` now carries the two statuses, the full/selected
+  `TestRunResult`s and the `FailureDetection`, with `classify()` / `reclassify(threshold)`),
+  `execution/TestResult` + `execution/SurefireReportParser` (per-test failure type/message/detail read
+  verbatim from Surefire XML), and `cli/DemoCli` (`--web` mode). The dashboard **re-implements no impact
+  analysis, test selection or classification** — it is a thin serializer of the engine's result.
+
+**Defect found and fixed during validation.** Launching `--web` from the packaged JAR printed its banner
+and then exited immediately: `com.sun.net.httpserver`'s dispatcher thread does not keep the JVM alive on
+every JDK, so returning from `main()` shut the loopback server down. `WebMain` now blocks the main thread
+until the user stops it (Ctrl+C), and the packaged JAR was re-verified to stay up and serve `/`,
+`/app.js` and `/api/health`.
+
+**Tests added (34, all new).** `report/FailureDetectionTest` (13 — FDR identity matching, the 90%
+boundary, 80% below, 0% missed-failure, N/A on zero failures, NOT_EVALUATED when the full run is absent /
+has no per-test detail / failed to compile, threshold clamping and reclassification without rerunning),
+`workflow/WorkflowClassificationTest` (10 — the four-way status separation of task §8) and
+`web/WebServerTest` (11 — HTTP API: URL/revision/operation/confirmation validation, duplicate-run
+rejection, a real temp-repo analyse returning the engine result, and threshold reclassification without
+rerun). No previously passing test was modified, weakened or skipped.
+
+**Validation (final task).** Focused batch `mvn -o test -Dtest=FailureDetectionTest,WorkflowClassificationTest,WebServerTest`
+= **34 run, 0 failures, BUILD SUCCESS** (`docs/verification/2026-11-30-final-focused-tests.log`). Full
+`mvn -o test` = **567 run, 0 failures, 0 errors, 0 skipped, BUILD SUCCESS**
+(`docs/verification/2026-11-30-final-full-test.log`). `mvn -o clean package` = **567 run, 0 failures, 0
+errors, 0 skipped, BUILD SUCCESS**, shaded JAR rebuilt (`docs/verification/2026-11-30-final-package.log`).
+`jar tf` confirms `web/index.html`, `web/styles.css`, `web/app.js` and the `com/analysis/tool/web/*`
+classes are packaged. Existing CLI behaviour is preserved (`DemoCli`, `RemoteWorkflowCli`, `InteractiveCli`
+tests still pass) and `--help` shows the new `--web [--port=8080]` mode
+(`docs/verification/2026-11-30-final-cli-help.txt`).
+
+**Honest scope note.** Verification was automated (unit + HTTP-API integration + packaged-JAR launch
+smoke check); no manual click-through of the browser UI was performed.
+
+Previous (2026-11-30, branch feature/complete-live-demo): **TASK 4 — transitive impact identity,
 call-site resolution, field-dependency edges and end-to-end validation** — VERIFIED. TASK 1–3 made
 identity *signature-aware* and *package-aware* at the FIRST hop leaving a change. TASK 4 closes four
 remaining correctness gaps without changing the architecture and without weakening the conservative

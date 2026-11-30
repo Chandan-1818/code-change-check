@@ -7,6 +7,8 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 
+import com.analysis.tool.web.WebMain;
+
 /**
  * Main live-demo and application entry point for Change-Sensitive Regression Test Selection (RTS).
  *
@@ -76,7 +78,15 @@ public class DemoCli {
             }
         }
 
-        // Mode 0a: Explicit interactive session.
+        // Mode 0a: Local web dashboard (the primary demonstration interface).
+        for (String opt : options) {
+            if ("--web".equals(opt)) {
+                WebMain.main(args);
+                return 0;
+            }
+        }
+
+        // Mode 0b: Explicit interactive session.
         for (String opt : options) {
             if ("--interactive".equals(opt)) {
                 return InteractiveCli.run(out, err);
@@ -220,6 +230,7 @@ public class DemoCli {
         out.println("  java -jar target/CODE-CHANGE-ANALYSIS-1.0-SNAPSHOT.jar --repo=<path> --base=<baseRev> --target=<targetRev> [pairs...] [options]");
         out.println("  java -jar target/CODE-CHANGE-ANALYSIS-1.0-SNAPSHOT.jar --url=<GIT_URL> [--base=<rev> --target=<rev>] [options]");
         out.println("  java -jar target/CODE-CHANGE-ANALYSIS-1.0-SNAPSHOT.jar --interactive");
+        out.println("  java -jar target/CODE-CHANGE-ANALYSIS-1.0-SNAPSHOT.jar --web [--port=8080]");
         out.println("  mvn exec:java [-Dexec.args=\"<arguments>\"]");
         out.println();
         out.println("Modes:");

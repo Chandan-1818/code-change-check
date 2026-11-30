@@ -1,0 +1,31 @@
+Packaged-dashboard launch smoke check (final task)
+=================================================
+Command (PowerShell): the shaded JAR is started detached, then the loopback API
+and static assets are requested, then the process is stopped.
+
+    java -jar target\CODE-CHANGE-ANALYSIS-1.0-SNAPSHOT.jar --web --port=8126 --no-open
+
+Startup banner (real output):
+
+    Change-Sensitive Regression Testing - local dashboard
+    Bound to the loopback interface only (not reachable from other machines).
+
+      Open in your browser: http://localhost:8126/
+
+    Press Ctrl+C to stop the server.
+
+Observed results:
+
+    HasExited=False                       # the server process stays alive
+    HEALTH 200: {"status":"ok"}           # GET /api/health
+    INDEX 200 bytes=9231 titleMatch=True  # GET /  (dashboard HTML is served)
+    APPJS 200 bytes=26377                 # GET /app.js
+
+Note: this check exists because an earlier build printed the banner and then
+exited immediately (the JDK HttpServer dispatcher thread did not keep the JVM
+alive). WebMain now blocks the main thread until the user stops it (Ctrl+C), so
+the loopback server remains up. The check above was run against the rebuilt
+target/CODE-CHANGE-ANALYSIS-1.0-SNAPSHOT.jar produced by `mvn -o clean package`.
+
+No manual click-through of the rendered UI in a browser was performed; only the
+HTTP endpoints above were exercised.

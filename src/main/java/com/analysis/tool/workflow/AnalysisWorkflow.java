@@ -32,7 +32,11 @@ import com.analysis.tool.impact.TestSelectionReport;
 import com.analysis.tool.impact.TestSourceProvider;
 import com.analysis.tool.preflight.Preflight;
 import com.analysis.tool.preflight.PreflightResult;
+import com.analysis.tool.progress.ProgressListener;
 import com.analysis.tool.remote.RemoteRepository;
+import com.analysis.tool.report.FailureDetection;
+import com.analysis.tool.report.TestExecutionStatus;
+import com.analysis.tool.report.WorkflowStatus;
 import com.analysis.tool.testgen.GeneratedTestWriter;
 import com.analysis.tool.testgen.TestEmitter;
 import com.analysis.tool.testgen.TestGenerator;
@@ -87,6 +91,14 @@ public final class AnalysisWorkflow {
         public int maxDepth = ImpactAnalyzer.UNLIMITED_DEPTH;
         /** Timeout for each isolated Maven run. */
         public long timeoutMillis = TestRunner.DEFAULT_TIMEOUT_MILLIS;
+        /**
+         * Failure-detection threshold (%). The selection is judged against it
+         * when both the full suite and the selected subset have run. Changing
+         * it only changes the classification, never the selection.
+         */
+        public double failureThresholdPercent = FailureDetection.DEFAULT_THRESHOLD_PERCENT;
+        /** Truthful stage progress; defaults to no reporting. */
+        public ProgressListener progressListener = ProgressListener.NOOP;
     }
 
     /** Everything the terminal report needs, all computed from the real run. */
@@ -132,6 +144,8 @@ public final class AnalysisWorkflow {
         public double testReductionPercent;
         public Set<String> selectedIdentifiers = new TreeSet<>();
         public Set<String> generatedSelected = new TreeSet<>();
+        /** Every existing test identifier discovered at the target revision. */
+        public Set<String> existingTestIdentifiers = new TreeSet<>();
         public Set<String> untestedMethods = new TreeSet<>();
         public Set<String> removedMethods = new TreeSet<>();
         public Set<String> potentiallyBrokenTests = new TreeSet<>();
@@ -162,6 +176,20 @@ public final class AnalysisWorkflow {
         public boolean timedOut;
         public boolean buildSucceeded = true;
         public String preservedLogsPath;
+        /** Wall-clock duration of the isolated execution, in milliseconds. */
+        public long executionDurationMillis;
+
+        // STRUCTURED EXECUTION REPORTING (independent of the terminal report)
+        /** Whether the application pipeline completed, aborted or hit an infrastructure error. */
+        public WorkflowStatus workflowStatus = WorkflowStatus.COMPLETED;
+        /** The target project's own test outcome, independent of {@link #workflowStatus}. */
+        public TestExecutionStatus testExecutionStatus = TestExecutionStatus.NOT_EXECUTED;
+        /** Failure-detection effectiveness of the selection; null when it was never applicable. */
+        public FailureDetection failureDetection;
+        /** The full-suite run at the target commit, retained so the threshold can be reapplied. */
+        public TestRunResult fullRun;
+        /** The selected-subset run at the target commit, retained so the threshold can be reapplied. */
+        public TestRunResult selectedRun;
 
         // MESSAGES
         public final List<String> notes = new ArrayList<>();
@@ -169,12 +197,64 @@ public final class AnalysisWorkflow {
         public String javaScopeMessage;
         /** Non-null when the run stopped before producing an analysis. */
         public String failureMessage;
+        /** True when the run stopped for an environmental reason, not a deliberate abort. */
+        public boolean infrastructureFailure;
         /** 0 = success, 1 = invalid revision, 2 = analysis failure, 3 = execution failure. */
         public int exitCode;
 
         /** True when Java analysis/selection/generation actually ran. */
         public boolean javaProcessingRan() {
             return failureMessage == null && javaScopeMessage == null;
+        }
+
+        /**
+         * Derives the workflow status and the target project's test-execution
+         * status from the recorded run (PHASE 8). A target project's failing
+         * tests never degrade the workflow status: they are two independent
+         * facts about the same run.
+         */
+        public void classify() {
+            if (infrastructureFailure) {
+                workflowStatus = WorkflowStatus.INFRASTRUCTURE_ERROR;
+            } else if (failureMessage != null) {
+                // A refusal or unresolvable revision stopped the run on purpose.
+                workflowStatus = WorkflowStatus.ABORTED;
+            } else if (timedOut) {
+                // An interrupted execution is an environmental failure, not a
+                // statement about the target project's tests.
+                workflowStatus = WorkflowStatus.INFRASTRUCTURE_ERROR;
+            } else if (executionRan && !buildSucceeded && !compilationFailed) {
+                workflowStatus = WorkflowStatus.INFRASTRUCTURE_ERROR;
+            } else {
+                workflowStatus = WorkflowStatus.COMPLETED;
+            }
+
+            if (!executionRan) {
+                testExecutionStatus = TestExecutionStatus.NOT_EXECUTED;
+            } else if (compilationFailed || !buildSucceeded) {
+                testExecutionStatus = TestExecutionStatus.BUILD_OR_COMPILATION_ERROR;
+            } else if (timedOut) {
+                // The run was cut short, so the outcome is unknown rather than passed.
+                testExecutionStatus = TestExecutionStatus.NOT_EXECUTED;
+            } else if (errors > 0) {
+                testExecutionStatus = TestExecutionStatus.TEST_ERRORS;
+            } else if (failed > 0) {
+                testExecutionStatus = TestExecutionStatus.FAILURES_DETECTED;
+            } else {
+                testExecutionStatus = TestExecutionStatus.PASSED;
+            }
+        }
+
+        /**
+         * Recomputes the failure-detection classification against a new
+         * threshold, without rerunning anything. Returns the fresh
+         * {@link FailureDetection}; it is also stored on this result.
+         */
+        public FailureDetection reclassify(double thresholdPercent) {
+            FailureDetection detection =
+                    FailureDetection.evaluate(fullRun, selectedRun, thresholdPercent);
+            this.failureDetection = detection;
+            return detection;
         }
 
         /** Renders the PHASE 11 terminal report. */
@@ -345,6 +425,37 @@ public final class AnalysisWorkflow {
             out.println();
             out.println(executionStatus);
 
+            out.println();
+            out.println("WORKFLOW STATUS (independent of the target project's tests)");
+            out.println();
+            out.println(workflowStatus);
+            out.println("Target test execution status: " + testExecutionStatus);
+            if (executionRan) {
+                out.println();
+                out.println("REGRESSION DETECTION (failure-detection effectiveness)");
+                out.println();
+                if (failureDetection == null) {
+                    out.println("REGRESSION DETECTION: NOT EVALUATED");
+                    out.println("Reason: Full-suite comparison unavailable.");
+                } else {
+                    out.println("REGRESSION DETECTION: " + failureDetection.getStatus());
+                    if (failureDetection.isNotApplicable()) {
+                        out.println("Failure Detection Rate: N/A (no failures observed)");
+                    } else if (failureDetection.getFailureDetectionRatePercent() == null) {
+                        out.println("Failure Detection Rate: N/A");
+                    } else {
+                        out.println("Failure Detection Rate: "
+                                + formatPercent(failureDetection.getFailureDetectionRatePercent()) + "%");
+                    }
+                    out.println("Required Threshold: "
+                            + formatPercent(failureDetection.getThresholdPercent()) + "%");
+                    out.println("Full-suite failures: " + failureDetection.getFullSuiteFailureCount());
+                    out.println("Detected by selection: " + failureDetection.getDetectedFailureCount());
+                    out.println("Missed failures: " + failureDetection.getMissedFailureCount());
+                    out.println(failureDetection.getMessage());
+                }
+            }
+
             for (String note : notes) {
                 out.println();
                 out.println("NOTE: " + note);
@@ -411,6 +522,8 @@ public final class AnalysisWorkflow {
     private static final ChangedFileClassifier CLASSIFIER = new ChangedFileClassifier();
 
     public static Result analyze(Options options, PrintStream out) {
+        ProgressListener progress = options.progressListener != null
+                ? options.progressListener : ProgressListener.NOOP;
         Result result = new Result();
         result.repositoryLabel = options.repositoryLabel != null
                 ? options.repositoryLabel
@@ -422,9 +535,11 @@ public final class AnalysisWorkflow {
         result.executionRequested = options.execute;
 
         // ---- Preflight / project discovery (H9, reused unchanged) ----------
+        progress.onStage(ProgressListener.DISCOVERING);
         PreflightResult preflight = Preflight.validate(options.repoPath);
         result.compatibility = preflight.getSummary();
         discover(options.repoPath, preflight, result);
+        progress.onStage(ProgressListener.BUILD_SYSTEM);
 
         if (preflight.isUnsupported()) {
             result.failureMessage = "preflight validation refused this repository";
@@ -432,8 +547,7 @@ public final class AnalysisWorkflow {
             for (String reason : preflight.getRejections()) {
                 result.discoveryNotes.add("refused: " + reason);
             }
-            result.render(out);
-            return result;
+            return finish(progress, result, out);
         }
         for (String reduction : preflight.getReductions()) {
             result.discoveryNotes.add("reduced confidence: " + reduction);
@@ -447,21 +561,20 @@ public final class AnalysisWorkflow {
                     result.failureMessage = "invalid base revision (cannot be resolved in "
                             + options.repoPath + "): " + options.baseRevision;
                     result.exitCode = 1;
-                    result.render(out);
-                    return result;
+                    return finish(progress, result, out);
                 }
                 if (!revisionCheck.canResolve(options.targetRevision)) {
                     result.failureMessage = "invalid target revision (cannot be resolved in "
                             + options.repoPath + "): " + options.targetRevision;
                     result.exitCode = 1;
-                    result.render(out);
-                    return result;
+                    return finish(progress, result, out);
                 }
             } finally {
                 revisionCheck.close();
             }
 
             // ---- Change detection (file level) ---------------------------
+            progress.onStage(ProgressListener.ANALYZING_CHANGES);
             result.diffEntries = changedFileEntries(options.repoPath,
                     options.baseRevision, options.targetRevision);
             List<String> changedPaths = new ArrayList<>();
@@ -520,8 +633,7 @@ public final class AnalysisWorkflow {
                 }
                 addMultiLanguageNotes(result);
                 result.executionStatus = "NOT RUN";
-                result.render(out);
-                return result;
+                return finish(progress, result, out);
             }
 
             addMultiLanguageNotes(result);
@@ -548,10 +660,11 @@ public final class AnalysisWorkflow {
             // none this pass is reused as the final report.
             TestSelectionReport probe = new ChangeImpactAnalyzer().analyzeTransitively(
                     options.repoPath, options.baseRevision, options.targetRevision,
-                    mappings, Collections.<String>emptyList(), options.maxDepth, changedPaths);
+                    mappings, Collections.<String>emptyList(), options.maxDepth, changedPaths, progress);
             Set<String> eligibleClassNames = eligibleClassNames(probe);
 
             // ---- Generation (PHASE 8, reuses the existing local generator) --
+            progress.onStage(ProgressListener.GENERATING);
             Map<String, String> generatedTestFiles = new TreeMap<>();
             if (options.generatedDir != null) {
                 generatedTestFiles.putAll(readGeneratedTests(options.generatedDir));
@@ -562,11 +675,12 @@ public final class AnalysisWorkflow {
 
             List<String> generatedSources = new ArrayList<>(generatedTestFiles.values());
 
+            progress.onStage(ProgressListener.SELECTING_TESTS);
             TestSelectionReport report = generatedSources.isEmpty()
                     ? probe
                     : new ChangeImpactAnalyzer().analyzeTransitively(
                             options.repoPath, options.baseRevision, options.targetRevision,
-                            mappings, generatedSources, options.maxDepth, changedPaths);
+                            mappings, generatedSources, options.maxDepth, changedPaths, progress);
 
             result.changedMembers = new TreeSet<>(report.getChangedMembers());
             result.impactedMethods = new TreeSet<>(report.getImpactedMethods());
@@ -597,7 +711,8 @@ public final class AnalysisWorkflow {
             result.selectedExistingCount = result.selectedIdentifiers.size() - result.selectedGeneratedCount;
 
             // ---- Selection metrics (PHASE 7 formula) ----------------------
-            result.totalExistingTests = countExistingTestMethods(options.repoPath, options.targetRevision);
+            result.existingTestIdentifiers = existingTestIdentifiers(options.repoPath, options.targetRevision);
+            result.totalExistingTests = result.existingTestIdentifiers.size();
             result.excludedCount = Math.max(0, result.totalExistingTests - result.selectedExistingCount);
             result.testReductionPercent = result.totalExistingTests == 0
                     ? 0.0
@@ -620,11 +735,18 @@ public final class AnalysisWorkflow {
                     result.notes.add("Execution was skipped: running build scripts and tests in this repository "
                             + "requires explicit confirmation (pass --yes, or confirm in the interactive prompt).");
                 } else {
-                    runExecution(options, result, generatedTestFiles, generatedClassNames, out);
+                    progress.onStage(ProgressListener.COMPILING);
+                    runExecution(options, result, generatedTestFiles, generatedClassNames, out, progress);
                 }
             } else {
                 result.executionStatus = "NOT RUN";
                 result.notes.add("Test execution was not requested.");
+            }
+
+            progress.onStage(ProgressListener.CALCULATING_RESULTS);
+            if (result.executionRan) {
+                result.failureDetection = FailureDetection.evaluate(
+                        result.fullRun, result.selectedRun, options.failureThresholdPercent);
             }
 
             // ---- Exit code ------------------------------------------------
@@ -633,15 +755,27 @@ public final class AnalysisWorkflow {
             } else {
                 result.exitCode = 0;
             }
-            result.render(out);
-            return result;
+            return finish(progress, result, out);
 
         } catch (Exception e) {
             result.failureMessage = e.getMessage() == null ? e.toString() : e.getMessage();
+            result.infrastructureFailure = true;
             result.exitCode = 2;
-            result.render(out);
-            return result;
+            return finish(progress, result, out);
         }
+    }
+
+    /**
+     * Classifies the run (PHASE 8), renders the terminal report and reports the
+     * final progress stage. The single exit point keeps the classification
+     * consistent no matter which branch ended the run.
+     */
+    private static Result finish(ProgressListener progress, Result result, PrintStream out) {
+        result.classify();
+        progress.onStage(ProgressListener.PREPARING_REPORT);
+        result.render(out);
+        progress.onStage(ProgressListener.DONE);
+        return result;
     }
 
     // ------------------------------------------------------------------
@@ -892,7 +1026,8 @@ public final class AnalysisWorkflow {
 
     private static void runExecution(Options options, Result result,
                                      Map<String, String> generatedTestFiles,
-                                     Set<String> generatedClassNames, PrintStream out) throws Exception {
+                                     Set<String> generatedClassNames, PrintStream out,
+                                     ProgressListener progress) throws Exception {
 
         out.println();
         out.println("Executing in an isolated checkout of " + options.targetRevision
@@ -919,10 +1054,17 @@ public final class AnalysisWorkflow {
                         + " generated test file(s) in the isolated checkout (original repository untouched).");
             }
 
+            progress.onStage(ProgressListener.EXECUTING);
+            long startedAt = System.currentTimeMillis();
             TestRunner runner = new TestRunner(options.timeoutMillis);
             TestRunResult fullRun = runner.runFullSuite(checkout.getPath());
             TestRunResult selectedRun = runner.runSelectedTests(checkout.getPath(), result.selectedIdentifiers);
+            result.executionDurationMillis = System.currentTimeMillis() - startedAt;
             result.executionRan = true;
+            // Both runs are retained so the failure-detection rate can be
+            // recomputed against a different threshold without rerunning Maven.
+            result.fullRun = fullRun;
+            result.selectedRun = selectedRun;
 
             result.passed = selectedRun.getPassed();
             result.failed = selectedRun.getFailed();
@@ -1073,7 +1215,7 @@ public final class AnalysisWorkflow {
     // Helpers
     // ------------------------------------------------------------------
 
-    private static int countExistingTestMethods(String repoPath, String revision) throws IOException {
+    private static Set<String> existingTestIdentifiers(String repoPath, String revision) throws IOException {
         TestSourceProvider provider = new TestSourceProvider();
         Set<String> identifiers = new TreeSet<>();
         GitAnalyzer git = new GitAnalyzer(repoPath);
@@ -1098,7 +1240,7 @@ public final class AnalysisWorkflow {
         } finally {
             git.close();
         }
-        return identifiers.size();
+        return identifiers;
     }
 
     private static List<FileMapping> discoverMappings(String repoPath, String base, String target)
